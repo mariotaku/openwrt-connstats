@@ -55,6 +55,34 @@ void neigh_foreach(void (*cb)(uint32_t, const uint8_t[6], void *), void *a)
 		cb(arp[i].ip, arp[i].mac, a);
 }
 
+/* fake IPv6 neighbour table */
+static struct { uint8_t ip[16]; uint8_t mac[6]; } nd6[16];
+static int n_nd6;
+
+bool cs_is_lan_if(int ifindex) { return ifindex == 2; }
+
+bool neigh6_find(const uint8_t ip[16], uint8_t mac[6])
+{
+	int i;
+
+	for (i = 0; i < n_nd6; i++) {
+		if (!memcmp(nd6[i].ip, ip, 16)) {
+			memcpy(mac, nd6[i].mac, 6);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void neigh6_foreach(void (*cb)(const uint8_t[16], const uint8_t[6], void *), void *a)
+{
+	int i;
+
+	for (i = 0; i < n_nd6; i++)
+		cb(nd6[i].ip, nd6[i].mac, a);
+}
+
 static int failures, checks;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; \
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -439,6 +467,112 @@ static void test_aliases(void)
 	CHECK(ident_alias(MAC(0xb0, 0x00)) == NULL);
 }
 
+
+static void nd6_set(const char *ip, int hi, int lo)
+{
+	inet_pton(AF_INET6, ip, nd6[n_nd6].ip);
+	memcpy(nd6[n_nd6].mac, (uint8_t[]){ 0x02, 0x00, 0x00, 0x00, hi, lo }, 6);
+	n_nd6++;
+}
+
+static void a6(uint8_t out[16], const char *t)
+{
+	inet_pton(AF_INET6, t, out);
+}
+
+/* IPv6 identity: neighbour MAC, extender MACs, EUI-64 of known MACs */
+static void test_ipv6(void)
+{
+	uint64_t via, id, ext = MAC(0xed, 0x48);
+	uint8_t a[16], out[4][16];
+
+	n_arp = n_nd6 = 0;
+	now_mono += 10;
+	arp_set(3, 0xed, 0x40);
+	arp_set(16, 0xed, 0x48);	/* a leased phone behind the extender */
+	arp_set(7, 0xee, 0x01);		/* a normal device */
+	write_leases("9999 02:00:00:00:ed:40 10.0.0.3 extender *\n"
+	             "9999 02:00:00:00:aa:01 10.0.0.16 phone *\n"
+	             "9999 02:00:00:00:ee:01 10.0.0.7 plain *\n", now_mono);
+	ident_set_lease_path(leasepath);
+	ident_poll();
+
+	/* the EUI-64 helper: bit 1 of the first byte flipped back */
+	a6(a, "2001:db8::0:ff:fe00:aa01");
+	CHECK(ident_eui64_mac(a) == MAC(0xaa, 0x01));
+	a6(a, "2001:db8::1");
+	CHECK(ident_eui64_mac(a) == 0);
+
+	/* (a) a device with its own MAC: that MAC, v6 and v4 on one identity */
+	nd6_set("2001:db8:0:1::7", 0xee, 0x01);
+	a6(a, "2001:db8:0:1::7");
+	id = ident_resolve6(a, &via);
+	CHECK(id == MAC(0xee, 0x01) && via == 0);
+	CHECK(ident_resolve(IP(7), &via) == id);
+
+	/* (c) a MAC only the neighbour table knows */
+	nd6_set("2001:db8:0:1::9", 0x99, 0x09);
+	a6(a, "2001:db8:0:1::9");
+	CHECK(ident_resolve6(a, &via) == MAC(0x99, 0x09) && via == 0);
+
+	/* not a neighbour: 0 */
+	a6(a, "2001:db8:0:1::77");
+	CHECK(ident_resolve6(a, &via) == 0);
+
+	/* (b) behind the extender (the phone's v4 shows it as the via MAC) */
+	CHECK(ident_resolve(IP(16), &via) == MAC(0xaa, 0x01) && via == ext);
+	nd6_set("2001:db8:0:1:0:ff:fe00:aa01", 0xed, 0x48);	/* phone's EUI-64 */
+	nd6_set("2001:db8:0:1:0:ff:fe00:dd05", 0xed, 0x48);	/* an unknown device's EUI-64 */
+	nd6_set("2001:db8:0:1:5a1:7c3e:91d0:4b2a", 0xed, 0x48);	/* a privacy address */
+	a6(a, "2001:db8:0:1:0:ff:fe00:aa01");
+	id = ident_resolve6(a, &via);
+	CHECK(id == MAC(0xaa, 0x01) && via == ext);
+	a6(a, "2001:db8:0:1:0:ff:fe00:dd05");
+	id = ident_resolve6(a, &via);
+	CHECK(id == (ID_V6BUCKET | ext) && via == 0);
+	a6(a, "2001:db8:0:1:5a1:7c3e:91d0:4b2a");
+	CHECK(ident_resolve6(a, &via) == (ID_V6BUCKET | ext));
+
+	/* a static host or an alias MAC counts as known, too */
+	ident_host_add("tv", "02:00:00:00:dd:05", NULL);
+	a6(a, "2001:db8:0:1:0:ff:fe00:dd05");
+	CHECK(ident_resolve6(a, &via) == MAC(0xdd, 0x05) && via == ext);
+	ident_hosts_clear();
+	CHECK(ident_resolve6(a, &via) == (ID_V6BUCKET | ext));
+	ident_alias_add("02:00:00:00:dd:05", "Speaker");
+	CHECK(ident_resolve6(a, &via) == MAC(0xdd, 0x05) && via == ext);
+	ident_aliases_clear();
+
+	/* the extender's own EUI-64 address embeds its own (lease) MAC */
+	nd6_set("2001:db8:0:1:0:ff:fe00:ed48", 0xed, 0x48);
+	a6(a, "2001:db8:0:1:0:ff:fe00:ed48");
+	CHECK(ident_resolve6(a, &via) == (ID_V6BUCKET | ext));
+	ident_alias_add("02:00:00:00:ed:48", "Ext");
+	CHECK(ident_resolve6(a, &via) == ext && via == 0);
+	ident_aliases_clear();
+
+	/* the extender stays one when its clients leave the lease file */
+	write_leases("9999 02:00:00:00:ed:40 10.0.0.3 extender *\n", now_mono + 1);
+	now_mono += 5;
+	ident_poll();
+	a6(a, "2001:db8:0:1:5a1:7c3e:91d0:4b2a");
+	CHECK(ident_resolve6(a, &via) == (ID_V6BUCKET | ext));
+
+	/* addresses per device (global ones only), through the same rules */
+	CHECK(ident_ip6s(MAC(0xee, 0x01), out, 4) == 1);
+	CHECK(ident_ip6s(ID_V6BUCKET | ext, out, 4) == 4);	/* phone included: its lease is gone */
+	CHECK(ident_ip6s(ID_V6BUCKET | ext, out, 2) == 2);
+	CHECK(ident_ip6s(ID_IPFLAG | IP(5), out, 4) == 0);
+
+	/* ids that are not MACs cannot be named by aliases or static hosts */
+	ident_alias_add("v6:02:00:00:00:ed:48", "x");
+	CHECK(ident_alias(ID_V6BUCKET | ext) == NULL);
+	ident_host_add("x", "v6:02:00:00:00:ed:48", NULL);
+	CHECK(ident_dhcp_name(ID_V6BUCKET | ext, 0) == NULL);
+	ident_aliases_clear();
+	ident_hosts_clear();
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -454,6 +588,7 @@ int main(void)
 	test_static_hosts();
 	test_via_self();
 	test_aliases();
+	test_ipv6();
 
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd))

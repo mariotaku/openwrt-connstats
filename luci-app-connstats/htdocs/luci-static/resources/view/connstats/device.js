@@ -7,6 +7,12 @@
 'require network';
 'require view.connstats.common as cs';
 
+/* An IPv6 address is a long unbreakable string: let it wrap anywhere, with the
+ * full text as the tooltip */
+function wrapText(text) {
+	return E('span', { 'style': 'word-break:break-all', 'title': text }, text);
+}
+
 /* One table of all destinations, sorted by LuCI's own table sorting (click a
  * heading); every cell carries its raw value, and the first sort is by total
  * bytes, descending, the order the daemon already returns them in */
@@ -27,16 +33,16 @@ function destTable(rows, empty) {
 	cbi_update_table(table, (rows || []).map(function(e) {
 		return [
 			[ String(e.label).toLowerCase(), e.ptr ? E('div', {}, [
-				e.label,
+				String(e.label).indexOf(':') >= 0 ? wrapText(e.label) : e.label,
 				E('div', { 'style': 'opacity:.6;font-size:85%', 'title': _('reverse DNS (not verified)') }, e.ptr)
-			]) : e.label ],
+			]) : (String(e.label).indexOf(':') >= 0 ? wrapText(e.label) : e.label) ],
 			[ '%s/%05d'.format(e.proto, e.port), '%s/%d'.format(e.proto, e.port) ],
 			[ String(e.conns || 0), '%d'.format(e.conns || 0) ],
 			[ String(e.bytes_out || 0), cs.bytes(e.bytes_out) ],
 			[ String(e.bytes_in || 0), cs.bytes(e.bytes_in) ],
 			[ String(e.first_seen || 0), cs.time(e.first_seen) ],
 			[ String(e.last_seen || 0), cs.time(e.last_seen) ],
-			(e.ips || []).join(', ')
+			wrapText((e.ips || []).join(', '))
 		];
 	}), E('em', empty));
 

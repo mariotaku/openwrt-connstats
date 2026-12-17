@@ -18,10 +18,13 @@
 #include "history.h"
 #include "flowset.h"
 #include "seen.h"
+#include "neigh.h"
 
 extern struct ubus_context *cs_ubus_ctx;
 
 static struct blob_buf b;
+
+#define IP6_MAX 4		/* IPv6 addresses listed per device */
 
 /* Today's table, or (days > 1) a temporary table with today and the last
  * days - 1 day files merged into it. Release with put_table(). */
@@ -79,6 +82,15 @@ add_ip(struct blob_buf *buf, const char *name, uint32_t ip)
 	blobmsg_add_string(buf, name, s);
 }
 
+static void
+add_addr(struct blob_buf *buf, const char *name, const struct cs_addr *a)
+{
+	char s[INET6_ADDRSTRLEN];
+
+	addr_str(a, s, sizeof(s));
+	blobmsg_add_string(buf, name, s);
+}
+
 static int
 cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
           struct ubus_request_data *req, const char *method UNUSED,
@@ -98,7 +110,8 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u32(&b, "dns_entries", dnsmap_count_client());
 	blobmsg_add_u32(&b, "dns_global_entries", dnsmap_count_global());
 	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem() + seen_mem() +
-	                dnsmap_mem() + sni_mem() + ptr_mem());
+	                dnsmap_mem() + sni_mem() + ptr_mem() + neigh6_mem());
+	blobmsg_add_u32(&b, "neighbours6", neigh6_count());
 	blobmsg_add_u64(&b, "name_map_memory", dnsmap_mem());
 	blobmsg_add_u32(&b, "sni_entries", dnsmap_count_sni());
 	blobmsg_add_u32(&b, "sni_global_entries", dnsmap_count_sni_global());
@@ -112,6 +125,7 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u64(&b, "conntrack_events", cs_stat_ct_events);
 	blobmsg_add_u64(&b, "conntrack_dumps", cs_stat_ct_dumps);
 	blobmsg_add_u64(&b, "flows", cs_stat_flows);
+	blobmsg_add_u64(&b, "flows6", cs_stat_flows6);
 	blobmsg_add_u64(&b, "nflog_packets", cs_stat_nflog_pkts);
 	blobmsg_add_u64(&b, "dns_answers", cs_stat_dns_answers);
 	blobmsg_add_u64(&b, "sni_packets", cs_stat_sni_pkts);
@@ -190,8 +204,30 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 		if (d->id & ID_IPFLAG)
 			blobmsg_add_u8(&b, "no_mac", 1);
 
+		if (d->id & ID_V6BUCKET)
+			blobmsg_add_u8(&b, "v6_bucket", 1);
+
 		if (d->ip)
 			add_ip(&b, "ip", d->ip);
+
+		/* current global IPv6 addresses of the device (neighbour table) */
+		if (tab == store_main() && !(d->id & (ID_IPFLAG | ID_V6BUCKET))) {
+			uint8_t v6[IP6_MAX][16];
+			int n6 = ident_ip6s(d->id, v6, IP6_MAX), k;
+
+			if (n6) {
+				void *l = blobmsg_open_array(&b, "ip6");
+
+				for (k = 0; k < n6; k++) {
+					struct cs_addr x;
+
+					addr_from6(&x, v6[k]);
+					add_addr(&b, NULL, &x);
+				}
+
+				blobmsg_close_array(&b, l);
+			}
+		}
 
 		if (d->via) {
 			const char *vh = ident_via_hostname(d->via);
@@ -203,8 +239,19 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 				blobmsg_add_string(&b, "via_hostname", vh);
 		}
 
+		if (d->id & ID_V6BUCKET) {
+			/* the IPv6 traffic behind an extender that cannot be told apart */
+			uint64_t ext = d->id & ~ID_V6BUCKET;
+			const char *vh = ident_via_hostname(ext);
+			char name[80], ms[32];
+
+			store_id_str(ext, ms, sizeof(ms));
+			snprintf(name, sizeof(name), "IPv6 behind %s", vh ? vh : ms);
+			blobmsg_add_string(&b, "hostname", name);
+			blobmsg_add_string(&b, "name_source", "bucket");
+		}
 		/* effective name, looked up now so an alias change shows at once */
-		{
+		else {
 			const char *src = NULL, *al = ident_alias(d->id);
 			const char *nm = ident_name_src(d->id, d->ip, &src);
 
@@ -344,11 +391,10 @@ add_dest(struct blob_buf *buf, const struct dest *e)
 
 	a = blobmsg_open_array(buf, "ips");
 	for (i = 0; i < e->nips; i++) {
-		struct in_addr ad = { .s_addr = htonl(e->ips[i]) };
-		char s[INET_ADDRSTRLEN];
+		struct cs_addr ad;
 
-		inet_ntop(AF_INET, &ad, s, sizeof(s));
-		blobmsg_add_string(buf, NULL, s);
+		dest_ip(e, i, &ad);
+		add_addr(buf, NULL, &ad);
 	}
 	blobmsg_close_array(buf, a);
 	blobmsg_close_table(buf, t);

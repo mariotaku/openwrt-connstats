@@ -15,6 +15,14 @@ struct cs_config cfg;
 bool cs_selected(uint64_t id) { (void)id; return true; }
 size_t dnsmap_mem(void) { return 0; }
 
+static uint32_t dest_ip4(const struct dest *e, int k)
+{
+	struct cs_addr a;
+
+	dest_ip(e, k, &a);
+	return addr_v4(&a);
+}
+
 static int failures, checks;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; \
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -60,7 +68,7 @@ static void test_bounds_and_roundtrip(const char *tmpdir)
 	{
 		struct dest *e = find_dest(d, "cdn.example");
 
-		CHECK(e && e->nips == DEST_IPS && e->ips[3] == 0x03030309);
+		CHECK(e && e->nips == DEST_IPS && dest_ip4(e, 3) == 0x03030309);
 	}
 
 	for (i = 1; i < 10; i++)
@@ -708,6 +716,223 @@ static void test_router_row_purge(void)
 	store_reset(t, true, 0);
 }
 
+
+static struct cs_addr A6(const char *t)
+{
+	struct cs_addr a;
+
+	memset(&a, 0, sizeof(a));
+	CHECK(addr_parse(t, &a));
+	return a;
+}
+
+static bool has_ip6(const struct dest *e, const char *t)
+{
+	struct cs_addr want = A6(t), a;
+	int k;
+
+	for (k = 0; e && k < e->nips; k++) {
+		dest_ip(e, k, &a);
+		if (addr_eq(&a, &want))
+			return true;
+	}
+
+	return false;
+}
+
+/* IPv6 destinations: bare labels, mixed rows, eviction, relabelling */
+static void test_v6_rows(void)
+{
+	struct table *t = store_main();
+	struct device *d;
+	struct dest *e;
+	struct cs_addr x = A6("2001:db8:1::1"), y = A6("2001:db8:1::2"), v4;
+	char big[64];
+	int i;
+
+	cfg.max_devices = 16;
+	cfg.max_dest = 8;
+	store_reset(t, true, 0);
+	d = store_get(t, 0x020000000001ULL, 0xc0000214, 100, NULL);
+
+	/* an IPv6 destination that has no name is a bare row labelled with the
+	 * compressed text; the address is in the row, which turns wide */
+	store_account_addr(d, "2001:db8:1::1", 6, 443, &x, 1, 10, 20, 100);
+	e = find_dest(d, "2001:db8:1::1");
+	CHECK(e && e->wide && e->nips == 1 && has_ip6(e, "2001:db8:1::1"));
+	CHECK(store_bare_index_count() == 1);
+
+	/* a row of an IPv4 address stays small */
+	store_account(d, "192.0.2.5", 6, 443, RIP(192, 0, 2, 5), 1, 1, 1, 100);
+	e = find_dest(d, "192.0.2.5");
+	CHECK(e && !e->wide && e->nips == 1);
+	CHECK(store_bare_index_count() == 2);
+
+	/* a named row takes both families, the four most recent in all */
+	addr_from4(&v4, RIP(198, 51, 100, 1));
+	store_account_addr(d, "dual.example", 6, 443, &v4, 1, 1, 1, 101);
+	store_account_addr(d, "dual.example", 6, 443, &y, 1, 1, 1, 102);
+	e = find_dest(d, "dual.example");
+	CHECK(e && e->wide && e->nips == 2 && has_ip6(e, "198.51.100.1") && has_ip6(e, "2001:db8:1::2"));
+	for (i = 0; i < 3; i++) {
+		snprintf(big, sizeof(big), "2001:db8:2::%x", i + 1);
+		x = A6(big);
+		store_account_addr(d, "dual.example", 6, 443, &x, 0, 1, 1, 103 + i);
+	}
+	e = find_dest(d, "dual.example");
+	CHECK(e && e->nips == DEST_IPS && !has_ip6(e, "198.51.100.1") && has_ip6(e, "2001:db8:2::3"));
+
+	/* a flow to an address the device already has a named row for goes to
+	 * that row, also for IPv6 */
+	x = A6("2001:db8:2::2");
+	store_account_addr(d, "2001:db8:2::2", 6, 443, &x, 1, 5, 5, 110);
+	CHECK(!find_dest(d, "2001:db8:2::2"));
+	e = find_dest(d, "dual.example");
+	CHECK(e && e->bytes_out == 10);
+
+	/* the sweep names a bare IPv6 row from the device's named rows; the
+	 * lookup callback is never asked about an IPv6 address */
+	x = A6("2001:db8:1::5");
+	store_account_addr(d, "2001:db8:1::5", 17, 443, &x, 1, 1, 1, 120);
+	CHECK(find_dest(d, "2001:db8:1::5"));
+	store_account_addr(d, "dual.example", 17, 443, &x, 1, 1, 1, 121);
+	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 1);
+	CHECK(!find_dest(d, "2001:db8:1::5"));
+	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 0);
+
+	/* the table is bounded as before; evicting a wide row frees its array
+	 * (the leak checker would report it) */
+	for (i = 0; i < 40; i++) {
+		snprintf(big, sizeof(big), "2001:db8:3::%x", i + 1);
+		x = A6(big);
+		store_account_addr(d, big, 6, 80, &x, 1, 1, 1, 200 + i);
+	}
+	CHECK(d->ndest <= cfg.max_dest);
+
+	store_reset(t, true, 0);
+	CHECK(store_bare_index_count() == 0);
+	cfg.max_dest = 64;
+}
+
+static const char *old_state =
+	"connstats-state 1 20240101\n"
+	"D 02:00:00:00:00:01 3221225995 host-a 3 300 3000 1000 2000 0 - - - -\n"
+	"T api.example 6 443 2 200 2000 1000 1900 2 198.51.100.1 198.51.100.2\n"
+	"T 198.51.100.9 17 53 1 100 1000 1100 2000 1 198.51.100.9\n"
+	"P 6 443 2 200 2000\n"
+	"P 17 53 1 100 1000\n"
+	"S 02:00:00:00:00:01 3221225995 1999 old name\n";
+
+/* State and history files: IPv6 addresses round trip, and a file written
+ * before IPv6 (IPv4 only) still loads */
+static void test_v6_files(const char *tmpdir)
+{
+	struct table *t = store_main(), other = { 0 };
+	struct device *d, *g;
+	struct dest *e;
+	struct cs_addr x = A6("2001:db8:1::1");
+	char path[300], day[9];
+	FILE *f;
+	const uint64_t bucket = ID_V6BUCKET | 0x020000000048ULL;
+	char line[256];
+	int n;
+
+	cfg.max_devices = 16;
+	cfg.max_dest = 64;
+	store_reset(t, true, 0);
+
+	/* an old file */
+	snprintf(path, sizeof(path), "%s/old-state", tmpdir);
+	f = fopen(path, "w");
+	fputs(old_state, f);
+	fclose(f);
+	n = store_load(t, path, day);
+	CHECK(n == 1 && !strcmp(day, "20240101"));
+	d = store_find(t, 0x020000000001ULL);
+	CHECK(d && d->conns == 3 && d->ndest == 2 && d->nports == 2);
+	e = d ? find_dest(d, "api.example") : NULL;
+	CHECK(e && !e->wide && e->nips == 2 && dest_ip4(e, 0) == RIP(198, 51, 100, 1));
+
+	/* now with IPv6: mixed and bare rows, the bucket, a v6-only device */
+	store_account_addr(d, "api.example", 6, 443, &x, 1, 10, 20, 1500);
+	e = find_dest(d, "api.example");
+	CHECK(e && e->wide && e->nips == 3 && has_ip6(e, "198.51.100.2") && has_ip6(e, "2001:db8:1::1"));
+	x = A6("2001:db8:9::77");
+	store_account_addr(d, "2001:db8:9::77", 6, 22, &x, 1, 1, 2, 1600);
+	g = store_get(t, bucket, 0, 1700, NULL);
+	store_account_addr(g, "2001:db8:5::5", 6, 443, &x, 1, 7, 7, 1700);
+	g = store_get(t, 0x020000000002ULL, 0, 1700, NULL);	/* no IPv4 address at all */
+	store_account_addr(g, "2001:db8:9::77", 17, 443, &x, 1, 3, 3, 1700);
+
+	snprintf(path, sizeof(path), "%s/v6-state", tmpdir);
+	CHECK(store_save(t, path, "20240102") == 0);
+
+	/* the text form: v6 tokens in the T line, the bucket's id */
+	f = fopen(path, "r");
+	{
+		bool saw_bucket = false, saw_t = false;
+
+		while (f && fgets(line, sizeof(line), f)) {
+			if (!strncmp(line, "D v6:02:00:00:00:00:48 0 ", 25))
+				saw_bucket = true;
+			if (!strncmp(line, "T api.example 6 443 3 ", 22) && strstr(line, " 2001:db8:1::1"))
+				saw_t = true;
+		}
+		CHECK(saw_bucket && saw_t);
+	}
+	if (f)
+		fclose(f);
+
+	/* loaded back into an empty table: everything is there */
+	n = store_load(&other, path, day);
+	CHECK(n == 3 && !strcmp(day, "20240102"));
+	CHECK(other.ndev == 3);
+	g = store_find(&other, bucket);
+	CHECK(g && g->ip == 0 && g->conns == 1 && g->bytes_out == 7);
+	e = g ? find_dest(g, "2001:db8:5::5") : NULL;
+	CHECK(e && e->wide && has_ip6(e, "2001:db8:9::77"));
+	d = store_find(&other, 0x020000000001ULL);
+	e = d ? find_dest(d, "api.example") : NULL;
+	CHECK(e && e->nips == 3 && has_ip6(e, "2001:db8:1::1") && has_ip6(e, "198.51.100.2") &&
+	      e->conns == 3 && e->bytes_out == 210);
+	store_free(&other);
+
+	/* the gzip day file and merging two days add up */
+	snprintf(path, sizeof(path), "%s/v6-day.db.gz", tmpdir);
+	CHECK(store_save_gz(t, path, "20240102") == 0);
+	CHECK(store_merge_gz(&other, path) == 3);
+	CHECK(store_merge_gz(&other, path) == 3);
+	g = store_find(&other, bucket);
+	CHECK(g && g->conns == 2 && g->bytes_out == 14);
+	e = g ? find_dest(g, "2001:db8:5::5") : NULL;
+	CHECK(e && e->conns == 2 && e->nips == 1);
+	store_free(&other);
+
+	/* merging a table into another one */
+	store_merge_table(&other, t);
+	CHECK(other.ndev == 3 && store_find(&other, bucket));
+	store_free(&other);
+
+	/* what an unknown id leaves out: its lines are skipped, the rest loads */
+	snprintf(path, sizeof(path), "%s/bad-state", tmpdir);
+	f = fopen(path, "w");
+	fputs("connstats-state 1 20240103\n"
+	      "D v6:zz 0 - 1 1 1 1 1 0 - - - -\n"
+	      "T x 6 1 1 1 1 1 1 1 2001:db8::1\n"
+	      "D 02:00:00:00:00:09 0 - 1 1 1 1 1 0 - - - -\n"
+	      "T y 6 1 1 1 1 1 1 2 not-an-ip 2001:db8::2\n", f);
+	fclose(f);
+	n = store_load(&other, path, NULL);
+	CHECK(n == 1 && other.ndev == 1);
+	e = find_dest(other.devs[0], "y");
+	CHECK(e && e->nips == 1 && has_ip6(e, "2001:db8::2"));
+	CHECK(!find_dest(other.devs[0], "x"));
+	store_free(&other);
+
+	store_reset(t, true, 0);
+	cfg.max_dest = 64;
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -723,6 +948,8 @@ int main(void)
 	test_size(dir);
 	test_fold_ghosts();
 	test_router_row_purge();
+	test_v6_rows();
+	test_v6_files(dir);
 
 	{
 		char cmd[400];

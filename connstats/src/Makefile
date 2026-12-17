@@ -7,7 +7,7 @@ CFLAGS ?= -O2
 WARN = -Wall -Wextra
 STD = -std=gnu99 -D_GNU_SOURCE
 
-OBJS = main.o ct.o flowset.o neigh.o dnsparse.o dnsmap.o nflog.o store.o seen.o ident.o dohlist.o label.o tls.o sni.o ptr.o ptr_io.o history.o ubus.o
+OBJS = main.o ct.o flow.o flowset.o neigh.o dnsparse.o dnsmap.o nflog.o store.o seen.o ident.o dohlist.o label.o tls.o sni.o ptr.o ptr_io.o history.o ubus.o
 
 all: connstats
 
@@ -18,13 +18,14 @@ connstats: $(OBJS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(STD) $(WARN) -c -o $@ $<
 
 # Host-side unit tests (host gcc, no cross libs): DNS reply parser and tables.
-test: test_dnsparse test_store test_seen test_ident test_doh test_flowset test_sni test_label test_ptr
+test: test_dnsparse test_store test_seen test_ident test_doh test_flowset test_flow test_sni test_label test_ptr
 	./test_dnsparse
 	./test_store
 	./test_seen
 	./test_ident
 	./test_doh
 	./test_flowset
+	./test_flow
 	./test_sni
 	./test_label
 	./test_ptr
@@ -49,6 +50,10 @@ test_flowset: test_flowset.c flowset.c flowset.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		$(STD) $(WARN) -o $@ test_flowset.c flowset.c
 
+test_flow: test_flow.c flow.c ident.c store.c seen.c flowset.c flow.h ident.h store.h seen.h flowset.h neigh.h connstats.h addr.h ct.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_flow.c flow.c ident.c store.c seen.c flowset.c -lz
+
 test_sni: test_sni.c tls.c sni.c tls.h sni.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		$(STD) $(WARN) -o $@ test_sni.c tls.c sni.c
@@ -69,6 +74,6 @@ test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
 
 
 clean:
-	rm -f connstats test_dnsparse test_store test_seen test_ident test_doh test_flowset test_sni test_label test_ptr *.o
+	rm -f connstats test_dnsparse test_store test_seen test_ident test_doh test_flowset test_flow test_sni test_label test_ptr *.o
 
 .PHONY: all test clean

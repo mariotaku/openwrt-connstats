@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <sys/signalfd.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <ifaddrs.h>
 
 #include <libubox/uloop.h>
 #include <libubox/blobmsg.h>
@@ -26,6 +28,7 @@
 
 #include "connstats.h"
 #include "ct.h"
+#include "flow.h"
 #include "flowset.h"
 #include "ident.h"
 #include "dohlist.h"
@@ -40,7 +43,7 @@
 #include "history.h"
 
 struct cs_config cfg;
-unsigned long cs_stat_ct_events, cs_stat_ct_dumps, cs_stat_flows;
+unsigned long cs_stat_ct_events, cs_stat_ct_dumps, cs_stat_flows, cs_stat_flows6;
 unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers, cs_stat_sni_pkts;
 
 struct ubus_context *cs_ubus_ctx;
@@ -54,14 +57,22 @@ struct subnet {
 
 static struct subnet subnets[MAX_SUBNETS];
 static int n_subnets;
+
+/* ifindex of the LAN devices (l3_device of the lan_interface networks) */
+#define MAX_LAN_IF 8
+static int lan_ifs[MAX_LAN_IF];
+static int n_lan_ifs;
+
+/* the router's own IPv6 addresses (every interface, link-local included) */
+#define MAX_LOCAL6 32
+static uint8_t local6[MAX_LOCAL6][16];
+static int n_local6;
 static time_t started;
 static int nflog_active_group = -1, sni_active_group = -1;
 static bool ptr_active;
 
 static struct uloop_timeout refresh_timer, save_timer, persist_timer;
 static struct uloop_fd sig_fd;
-
-#define IP4(a, b, c, d) (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
 
 void
 cs_log_info(const char *fmt, ...)
@@ -107,8 +118,8 @@ cs_is_lan(uint32_t ip)
 	return false;
 }
 
-static bool
-is_router(uint32_t ip)
+bool
+cs_is_router(uint32_t ip)
 {
 	int i;
 
@@ -119,48 +130,31 @@ is_router(uint32_t ip)
 	return false;
 }
 
-/* not LAN, private, loopback, link-local, multicast, broadcast/reserved */
-static bool
-is_remote(uint32_t ip)
-{
-	if ((ip >> 24) == 0 || (ip >> 24) == 10 || (ip >> 24) == 127)
-		return false;
-
-	if ((ip >> 16) == IP4(169, 254, 0, 0) >> 16 || (ip >> 20) == IP4(172, 16, 0, 0) >> 20 ||
-	    (ip >> 16) == IP4(192, 168, 0, 0) >> 16)
-		return false;
-
-	if ((ip >> 28) >= 0xe)		/* 224/4 multicast, 240/4 reserved + broadcast */
-		return false;
-
-	return !cs_is_lan(ip);
-}
-
 bool
-cs_selected(uint64_t id)
+cs_is_lan_if(int ifindex)
 {
 	int i;
 
-	for (i = 0; i < cfg.n_sel; i++)
-		if (cfg.sel[i] == id)
-			return cfg.include_mode;
+	for (i = 0; i < n_lan_ifs; i++)
+		if (lan_ifs[i] == ifindex)
+			return true;
 
-	return !cfg.include_mode;
+	return false;
+}
+
+bool
+cs_is_router6(const uint8_t ip[16])
+{
+	int i;
+
+	for (i = 0; i < n_local6; i++)
+		if (!memcmp(local6[i], ip, 16))
+			return true;
+
+	return false;
 }
 
 /* ---- DHCP leases ---------------------------------------------------- */
-
-/* Hostnames: a static host entry of /etc/config/dhcp, else the lease file;
- * both are held by ident.c. A user alias is not stored in the row: ubus looks
- * it up when it answers, so a changed or removed alias takes effect at once. */
-static void
-apply_hostname(struct device *d)
-{
-	const char *h = ident_dhcp_name(d->id, d->ip);
-
-	if (h)
-		snprintf(d->hostname, sizeof(d->hostname), "%s", h);
-}
 
 static void
 leases_apply(void)
@@ -169,114 +163,18 @@ leases_apply(void)
 	int i;
 
 	for (i = 0; i < t->ndev; i++)
-		apply_hostname(t->devs[i]);
+		cs_apply_hostname(t->devs[i]);
 }
 
 /* ---- flows ---------------------------------------------------------- */
-
-static void
-add_bypass(struct device *d, uint32_t flag, const char *kind, uint32_t ip)
-{
-	struct in_addr a = { .s_addr = htonl(ip) };
-	char buf[64], ipb[INET_ADDRSTRLEN];
-
-	if (d->bypass & flag)
-		return;
-
-	inet_ntop(AF_INET, &a, ipb, sizeof(ipb));
-	snprintf(buf, sizeof(buf), "%s:%s", kind, ipb);
-	store_bypass(d, flag, buf);
-}
-
-static void
-on_flow(const struct ct_flow *f)
-{
-	bool tcpudp = (f->proto == 6 || f->proto == 17);
-	bool dns = tcpudp && f->dport == 53;
-	bool dot = f->proto == 6 && f->dport == 853;
-	bool doh = tcpudp && f->dport == 443 && doh_match(f->dst);
-	bool remote;
-	unsigned conns;
-	uint64_t id, via;
-	struct device *d;
-	bool created;
-	time_t wall;
-
-	/* cheapest checks first: local side must be LAN */
-	if (!cs_is_lan(f->src))
-		return;
-
-	/* the router's own traffic is out of scope (what leaves from a LAN
-	 * address of the router is mostly its own daemons' probes) */
-	if (is_router(f->src))
-		return;
-
-	remote = is_remote(f->dst);
-
-	if (!remote && !(dns && !is_router(f->dst)))
-		return;
-
-	/* 1 for a NEW event, or for a flow whose NEW was never seen (it predates
-	 * the daemon, the table was reset since, or the event was lost) the
-	 * first time bytes show up; else 0 */
-	conns = f->id ? flowset_event(f->kind, f->id, f->out_bytes || f->in_bytes) :
-	        f->kind == FLOW_NEW;
-
-	/* a dump or DESTROY with no new bytes adds nothing (its NEW counted the
-	 * connection, and flagged any bypass): no device, row or last_seen */
-	if (!conns && !f->out_bytes && !f->in_bytes)
-		return;
-
-	/* lease MAC, else unique ARP MAC, else the address (hash lookup) */
-	id = ident_resolve(f->src, &via);
-
-	/* unselected devices are dropped here and never stored */
-	/* presence of every LAN device, selected or not: a timestamp only */
-	wall = time(NULL);
-	seen_touch_name(id, f->src, wall, ident_name(id, f->src));
-
-	if (!cs_selected(id))
-		return;
-
-	d = store_get(store_main(), id, f->src, wall, &created);
-	if (!d)
-		return;
-
-	d->via = via;
-
-	if (created)
-		apply_hostname(d);
-
-	if (dns && !is_router(f->dst))
-		add_bypass(d, BYP_DNS, "dns", f->dst);
-
-	if (dot)
-		add_bypass(d, BYP_DOT, "dot", f->dst);
-
-	if (doh)
-		add_bypass(d, BYP_DOH, "doh", f->dst);
-
-	if (remote) {
-		const char *label = label_lookup(f->src, f->dst, cs_mono());
-		char ipb[INET_ADDRSTRLEN];
-
-		if (!label) {
-			struct in_addr a = { .s_addr = htonl(f->dst) };
-
-			inet_ntop(AF_INET, &a, ipb, sizeof(ipb));
-			label = ipb;
-		}
-
-		store_account(d, label, f->proto, f->dport, f->dst,
-		              conns, f->out_bytes, f->in_bytes, wall);
-	}
-}
 
 /* ---- LAN subnets from netifd ---------------------------------------- */
 
 struct subnet_acc {
 	struct subnet s[MAX_SUBNETS];
 	int n;
+	int ifs[MAX_LAN_IF];
+	int nifs;
 };
 
 static void
@@ -284,16 +182,32 @@ status_cb(struct ubus_request *req, int type UNUSED, struct blob_attr *msg)
 {
 	static const struct blobmsg_policy p[] = {
 		{ "ipv4-address", BLOBMSG_TYPE_ARRAY },
+		{ "l3_device", BLOBMSG_TYPE_STRING },
+		{ "device", BLOBMSG_TYPE_STRING },
 	};
 	static const struct blobmsg_policy ap[] = {
 		{ "address", BLOBMSG_TYPE_STRING },
 		{ "mask", BLOBMSG_TYPE_INT32 },
 	};
 	struct subnet_acc *acc = req->priv;
-	struct blob_attr *tb[1], *cur;
+	struct blob_attr *tb[3], *cur;
 	size_t rem;
 
-	blobmsg_parse(p, 1, tb, blob_data(msg), blob_len(msg));
+	blobmsg_parse(p, 3, tb, blob_data(msg), blob_len(msg));
+
+	/* the interface the network's addresses live on (a bridge, say) */
+	{
+		struct blob_attr *dev = tb[1] ? tb[1] : tb[2];
+		unsigned int ix = dev ? if_nametoindex(blobmsg_get_string(dev)) : 0;
+		int k;
+
+		for (k = 0; ix && k < acc->nifs; k++)
+			if (acc->ifs[k] == (int)ix)
+				ix = 0;
+
+		if (ix && acc->nifs < MAX_LAN_IF)
+			acc->ifs[acc->nifs++] = ix;
+	}
 
 	if (!tb[0])
 		return;
@@ -325,6 +239,28 @@ status_cb(struct ubus_request *req, int type UNUSED, struct blob_attr *msg)
 	}
 }
 
+/* every IPv6 address of this machine: a flow from or to one of them is the
+ * router's own */
+static void
+local6_refresh(void)
+{
+	struct ifaddrs *ifa, *p;
+	uint8_t tmp[MAX_LOCAL6][16] = { { 0 } };
+	int n = 0;
+
+	if (getifaddrs(&ifa))
+		return;
+
+	for (p = ifa; p && n < MAX_LOCAL6; p = p->ifa_next) {
+		if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET6)
+			memcpy(tmp[n++], &((struct sockaddr_in6 *)p->ifa_addr)->sin6_addr, 16);
+	}
+
+	freeifaddrs(ifa);
+	memcpy(local6, tmp, sizeof(local6));
+	n_local6 = n;
+}
+
 static void
 subnets_refresh(void)
 {
@@ -347,7 +283,11 @@ subnets_refresh(void)
 	if (ok) {
 		memcpy(subnets, acc.s, sizeof(subnets));
 		n_subnets = acc.n;
+		memcpy(lan_ifs, acc.ifs, sizeof(lan_ifs));
+		n_lan_ifs = acc.nifs;
 	}
+
+	local6_refresh();
 }
 
 /* ---- config --------------------------------------------------------- */
@@ -387,7 +327,7 @@ add_sel(const char *s)
 {
 	uint64_t id;
 
-	if (cfg.n_sel < CS_MAX_SEL && store_id_parse(s, &id) && !(id & ID_IPFLAG))
+	if (cfg.n_sel < CS_MAX_SEL && store_id_parse(s, &id) && !(id & (ID_IPFLAG | ID_V6BUCKET)))
 		cfg.sel[cfg.n_sel++] = id;
 }
 
@@ -661,7 +601,7 @@ do_save(void)
 static uint64_t
 fold_resolve(uint32_t ip, uint64_t *via, void *ctx UNUSED)
 {
-	if (is_router(ip))
+	if (cs_is_router(ip))
 		return 0;
 
 	return ident_resolve(ip, via);
@@ -671,7 +611,7 @@ fold_resolve(uint32_t ip, uint64_t *via, void *ctx UNUSED)
 static bool
 keep_not_router(uint64_t id)
 {
-	return !((id & ID_IPFLAG) && is_router((uint32_t)id));
+	return !((id & ID_IPFLAG) && cs_is_router((uint32_t)id));
 }
 
 static void
@@ -711,7 +651,7 @@ nb_add(uint32_t ip, const uint8_t mac[6] UNUSED, unsigned int age, void *arg)
 static bool
 drop_router(uint32_t ip)
 {
-	return is_router(ip);
+	return cs_is_router(ip);
 }
 
 /* Every neighbour that is there (not failed or incomplete) was last seen
@@ -737,7 +677,7 @@ seen_from_neigh(void)
 		uint32_t ip = l.v[i].ip;
 		uint64_t id, via;
 
-		if (!cs_is_lan(ip) || is_router(ip))
+		if (!cs_is_lan(ip) || cs_is_router(ip))
 			continue;
 
 		id = ident_resolve(ip, &via);
@@ -1048,7 +988,7 @@ main(int argc, char **argv)
 			cs_log_info("restored %d name map entries", n);
 	}
 
-	err = ct_connect(1024 * 1024, on_flow);
+	err = ct_connect(1024 * 1024, flow_event);
 	if (err) {
 		fprintf(stderr, "connstats: conntrack netlink: %s\n", strerror(-err));
 		return 1;

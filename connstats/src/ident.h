@@ -21,6 +21,29 @@
  */
 uint64_t ident_resolve(uint32_t ip, uint64_t *via);
 
+/*
+ * IPv6 source address (16 bytes) of a flow. Returns 0 when the address is not
+ * a neighbour on a LAN interface (not a LAN device, or not known yet: the
+ * neighbour table is re-dumped on a miss, at most once a second). Else, by
+ * the MAC of the neighbour entry:
+ *   - a MAC that is not a MAC-rewriting extender's (a lease, static host or
+ *     alias MAC, or a MAC only the neighbour table knows): that MAC, so the
+ *     device's IPv6 and IPv4 traffic share one row;
+ *   - an extender's MAC (one seen as the ARP MAC of leased devices, see the
+ *     via MAC above): if the address is an EUI-64 one whose embedded MAC is
+ *     a lease, static host or alias MAC, that device (`*via` is the
+ *     extender's MAC); otherwise the bucket ID_V6BUCKET | extender MAC, one
+ *     per extender. Nothing is ever guessed.
+ */
+uint64_t ident_resolve6(const uint8_t ip[16], uint64_t *via);
+
+/* the MAC embedded in a modified EUI-64 address, 0 if it is not one */
+uint64_t ident_eui64_mac(const uint8_t ip[16]);
+
+/* Current global (2000::/3) neighbour addresses that resolve to `id`, at
+ * most `max`; returns how many. Uses the cached neighbour table only. */
+int ident_ip6s(uint64_t id, uint8_t out[][16], int max);
+
 /* Look for changes now (neighbour re-dump, lease file mtime), rebuild if any.
  * Called every refresh_interval; ident_resolve() does it on a lookup miss. */
 void ident_poll(void);

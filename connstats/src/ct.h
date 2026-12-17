@@ -5,10 +5,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "addr.h"
 #include "flowset.h"
 
 struct ct_flow {
-	uint32_t src, dst;		/* original direction, IPv4, host order */
+	struct cs_addr src, dst;	/* original direction, IPv4 as v4-mapped */
+	bool v6;			/* the flow is IPv6 (src, dst are not v4-mapped) */
 	uint8_t proto;
 	uint16_t dport;			/* host order, 0 for icmp */
 	uint64_t out_bytes;		/* original direction */

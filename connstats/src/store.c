@@ -26,7 +26,13 @@ store_main(void)
 void
 store_id_str(uint64_t id, char *buf, size_t len)
 {
-	if (id & ID_IPFLAG) {
+	if (id & ID_V6BUCKET) {
+		snprintf(buf, len, "v6:%02x:%02x:%02x:%02x:%02x:%02x",
+		         (unsigned)(id >> 40) & 0xff, (unsigned)(id >> 32) & 0xff,
+		         (unsigned)(id >> 24) & 0xff, (unsigned)(id >> 16) & 0xff,
+		         (unsigned)(id >> 8) & 0xff, (unsigned)id & 0xff);
+	}
+	else if (id & ID_IPFLAG) {
 		struct in_addr a = { .s_addr = htonl((uint32_t)id) };
 
 		inet_ntop(AF_INET, &a, buf, len);
@@ -44,16 +50,26 @@ store_id_parse(const char *s, uint64_t *id)
 {
 	unsigned int m[6];
 	struct in_addr a;
+	uint64_t flag = 0;
 	char c;
 	int i;
+
+	if (!strncmp(s, "v6:", 3)) {
+		flag = ID_V6BUCKET;
+		s += 3;
+	}
 
 	if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%c", &m[0], &m[1], &m[2], &m[3],
 	           &m[4], &m[5], &c) == 6) {
 		*id = 0;
 		for (i = 0; i < 6; i++)
 			*id = (*id << 8) | (m[i] & 0xff);
+		*id |= flag;
 		return true;
 	}
+
+	if (flag)
+		return false;
 
 	if (inet_pton(AF_INET, s, &a) == 1) {
 		*id = ID_IPFLAG | ntohl(a.s_addr);
@@ -68,6 +84,7 @@ proto_name(uint8_t proto, char *buf, size_t len)
 {
 	switch (proto) {
 	case 1:  return "icmp";
+	case 58: return "icmpv6";
 	case 6:  return "tcp";
 	case 17: return "udp";
 	case 47: return "gre";
@@ -79,9 +96,35 @@ proto_name(uint8_t proto, char *buf, size_t len)
 	return buf;
 }
 
+/* free what a row owns besides itself */
+static void
+dest_release(struct dest *e)
+{
+	if (e->wide) {
+		free(e->wip);
+		e->wip = NULL;
+		e->wide = 0;
+		e->nips = 0;
+	}
+}
+
+void
+dest_ip(const struct dest *e, int k, struct cs_addr *out)
+{
+	if (e->wide)
+		*out = e->wip[k];
+	else
+		addr_from4(out, e->ips[k]);
+}
+
 static void
 dev_free(struct device *d)
 {
+	int i;
+
+	for (i = 0; i < d->ndest; i++)
+		dest_release(&d->dest[i]);
+
 	free(d->dest);
 	free(d->ports);
 	free(d);
@@ -230,7 +273,7 @@ label_hash(const char *s, uint8_t proto, uint16_t port)
 
 static uint32_t label_hash(const char *s, uint8_t proto, uint16_t port);
 static void sanitize(char *dst, size_t len, const char *src);
-static void add_ip(struct dest *e, uint32_t ip);
+static void add_ip(struct dest *e, const struct cs_addr *ip);
 /* ---- bare-IP rows: index and relabelling ---------------------------- */
 
 /* A hint set of (device id, remote IP) pairs for which the device has, or
@@ -246,16 +289,16 @@ static void add_ip(struct dest *e, uint32_t ip);
 struct bare {
 	struct bare *next;
 	uint64_t devid;
-	uint32_t rip;
+	struct cs_addr rip;
 };
 
 static struct bare *bare_tab[BARE_BUCKETS];
 static size_t bare_n;
 
 static struct bare **
-bare_bucket(uint32_t rip)
+bare_bucket(const struct cs_addr *rip)
 {
-	return &bare_tab[(rip * 2654435761u) >> 21 & (BARE_BUCKETS - 1)];
+	return &bare_tab[addr_hash(rip) & (BARE_BUCKETS - 1)];
 }
 
 size_t
@@ -265,12 +308,12 @@ store_bare_index_count(void)
 }
 
 static void
-bare_note(uint64_t devid, uint32_t rip)
+bare_note(uint64_t devid, const struct cs_addr *rip)
 {
 	struct bare **head = bare_bucket(rip), *b;
 
 	for (b = *head; b; b = b->next)
-		if (b->rip == rip && b->devid == devid)
+		if (addr_eq(&b->rip, rip) && b->devid == devid)
 			return;
 
 	if (bare_n >= BARE_MAX)
@@ -281,19 +324,19 @@ bare_note(uint64_t devid, uint32_t rip)
 		return;
 
 	b->devid = devid;
-	b->rip = rip;
+	b->rip = *rip;
 	b->next = *head;
 	*head = b;
 	bare_n++;
 }
 
 static void
-bare_del(uint64_t devid, uint32_t rip)
+bare_del(uint64_t devid, const struct cs_addr *rip)
 {
 	struct bare **pp = bare_bucket(rip), *b;
 
 	for (; (b = *pp); pp = &b->next) {
-		if (b->rip == rip && b->devid == devid) {
+		if (addr_eq(&b->rip, rip) && b->devid == devid) {
 			*pp = b->next;
 			free(b);
 			bare_n--;
@@ -319,20 +362,34 @@ bare_clear(void)
 	bare_n = 0;
 }
 
-/* a label that is a dotted quad: a destination that never got a name */
+/* a label that is an address, IPv4 dotted quad or IPv6 as inet_ntop prints
+ * it: a destination that never got a name. (An IPv6 label must be in exactly
+ * the form this program writes, so that the text of the address and of the
+ * label compare equal.) */
 static bool
-label_ip(const char *l, uint32_t *ip)
+label_addr(const char *l, struct cs_addr *a)
 {
-	struct in_addr a;
+	struct in_addr v4;
+	struct in6_addr v6;
+	char back[INET6_ADDRSTRLEN];
 
-	if (l[0] < '0' || l[0] > '9' || strlen(l) > 15)
-		return false;
+	if (l[0] >= '0' && l[0] <= '9') {
+		if (strlen(l) <= 15 && inet_pton(AF_INET, l, &v4) == 1) {
+			addr_from4(a, ntohl(v4.s_addr));
+			return true;
+		}
+	}
 
-	if (inet_pton(AF_INET, l, &a) != 1)
-		return false;
+	/* the first group of an IPv6 address has at most four digits */
+	if (l[0] && (l[1] == ':' || (l[1] && (l[2] == ':' || (l[2] && (l[3] == ':' ||
+	    (l[3] && l[4] == ':')))))) && strlen(l) <= INET6_ADDRSTRLEN - 1 &&
+	    inet_pton(AF_INET6, l, &v6) == 1 &&
+	    inet_ntop(AF_INET6, &v6, back, sizeof(back)) && !strcmp(back, l)) {
+		addr_from6(a, v6.s6_addr);
+		return true;
+	}
 
-	*ip = ntohl(a.s_addr);
-	return true;
+	return false;
 }
 
 /* A non-IP label under which this device already accounts `rip`: the most
@@ -341,20 +398,22 @@ label_ip(const char *l, uint32_t *ip)
  * flow that outlives its map entry (daemon restart, 24 h age, LRU) would be
  * accounted under the bare address next to its own named row. */
 static const char *
-dev_name_for_ip(const struct device *d, uint32_t rip)
+dev_name_for_ip(const struct device *d, const struct cs_addr *rip)
 {
 	const struct dest *best = NULL;
-	uint32_t x;
+	struct cs_addr x;
 	int i, k;
 
 	for (i = 0; i < d->ndest; i++) {
 		const struct dest *e = &d->dest[i];
 
-		for (k = 0; k < e->nips; k++)
-			if (e->ips[k] == rip)
+		for (k = 0; k < e->nips; k++) {
+			dest_ip(e, k, &x);
+			if (addr_eq(&x, rip))
 				break;
+		}
 
-		if (k == e->nips || label_ip(e->label, &x))
+		if (k == e->nips || label_addr(e->label, &x))
 			continue;
 
 		if (!best || e->last > best->last)
@@ -367,13 +426,16 @@ dev_name_for_ip(const struct device *d, uint32_t rip)
 static void
 dest_merge(struct dest *e, const struct dest *o)
 {
+	struct cs_addr a;
 	int k;
 
 	/* a row that holds nothing (left by 0.1.0-r4 and older, see
 	 * store_account) only contributes its addresses */
 	if (!o->conns && !o->bytes_out && !o->bytes_in) {
-		for (k = 0; k < o->nips; k++)
-			add_ip(e, o->ips[k]);
+		for (k = 0; k < o->nips; k++) {
+			dest_ip(o, k, &a);
+			add_ip(e, &a);
+		}
 		return;
 	}
 
@@ -386,8 +448,10 @@ dest_merge(struct dest *e, const struct dest *o)
 	if (o->last > e->last)
 		e->last = o->last;
 
-	for (k = 0; k < o->nips; k++)
-		add_ip(e, o->ips[k]);
+	for (k = 0; k < o->nips; k++) {
+		dest_ip(o, k, &a);
+		add_ip(e, &a);
+	}
 }
 
 
@@ -421,6 +485,7 @@ relabel_dev(struct device *d, const char *from, const char *to)
 
 		if (j < d->ndest) {
 			dest_merge(&d->dest[j], e);
+			dest_release(e);
 			d->dest[i] = d->dest[--d->ndest];
 			store_stat_merged++;
 		}
@@ -438,27 +503,30 @@ relabel_dev(struct device *d, const char *from, const char *to)
 }
 
 int
-store_relabel_ip(uint32_t client, uint32_t rip, const char *name)
+store_relabel_ip(uint32_t client, uint32_t rip4, const char *name)
 {
-	struct bare **pp = bare_bucket(rip), *b;
-	char from[INET_ADDRSTRLEN], to[LABEL_MAX];
-	struct in_addr a = { .s_addr = htonl(rip) };
+	struct cs_addr rip;
+	struct bare **pp, *b;
+	char from[INET6_ADDRSTRLEN], to[LABEL_MAX];
 	int n = 0;
 
+	addr_from4(&rip, rip4);
+	pp = bare_bucket(&rip);
+
 	/* nothing indexed for this address: the common case */
-	for (b = *pp; b && b->rip != rip; b = b->next)
+	for (b = *pp; b && !addr_eq(&b->rip, &rip); b = b->next)
 		;
 
 	if (!b)
 		return 0;
 
-	inet_ntop(AF_INET, &a, from, sizeof(from));
+	addr_str(&rip, from, sizeof(from));
 	sanitize(to, sizeof(to), name);
 
 	while ((b = *pp)) {
 		struct device *d;
 
-		if (b->rip != rip) {
+		if (!addr_eq(&b->rip, &rip)) {
 			pp = &b->next;
 			continue;
 		}
@@ -493,20 +561,22 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 
 		for (j = 0; j < d->ndest; j++) {
 			char from[LABEL_MAX];
-			const char *name;
-			uint32_t rip;
+			const char *name = NULL;
+			struct cs_addr rip;
 
-			if (!label_ip(d->dest[j].label, &rip))
+			if (!label_addr(d->dest[j].label, &rip))
 				continue;
 
-			name = lookup(d->ip, rip, ctx);
+			/* the DNS and SNI maps know IPv4 addresses only */
+			if (addr_is4(&rip))
+				name = lookup(d->ip, addr_v4(&rip), ctx);
 			if (!name)
-				name = dev_name_for_ip(d, rip);
+				name = dev_name_for_ip(d, &rip);
 			if (!name) {
 				bare++;
 
-				if (store_bare_hook && t == &store_today)
-					store_bare_hook(rip);
+				if (store_bare_hook && t == &store_today && addr_is4(&rip))
+					store_bare_hook(addr_v4(&rip));
 
 				continue;
 			}
@@ -525,7 +595,7 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 			}
 
 			if (d->tracked)
-				bare_del(d->id, rip);
+				bare_del(d->id, &rip);
 		}
 	}
 
@@ -534,10 +604,10 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 
 		for (i = 0; i < t->ndev; i++) {
 			for (j = 0; j < t->devs[i]->ndest; j++) {
-				uint32_t rip;
+				struct cs_addr rip;
 
-				if (label_ip(t->devs[i]->dest[j].label, &rip))
-					bare_note(t->devs[i]->id, rip);
+				if (label_addr(t->devs[i]->dest[j].label, &rip))
+					bare_note(t->devs[i]->id, &rip);
 			}
 		}
 	}
@@ -583,6 +653,7 @@ dest_slot(struct device *d, const char *label, uint8_t proto, uint16_t port, tim
 
 	if (d->ndest >= cfg.max_dest && d->ndest > 0) {
 		e = &d->dest[pick_dest_victim(d)];
+		dest_release(e);
 	}
 	else {
 		if (d->ndest >= d->capdest) {
@@ -611,10 +682,10 @@ dest_slot(struct device *d, const char *label, uint8_t proto, uint16_t port, tim
 	e->first = e->last = now;
 
 	if (d->tracked) {
-		uint32_t rip;
+		struct cs_addr rip;
 
-		if (label_ip(label, &rip))
-			bare_note(d->id, rip);
+		if (label_addr(label, &rip))
+			bare_note(d->id, &rip);
 	}
 
 	return e;
@@ -675,22 +746,50 @@ sanitize(char *dst, size_t len, const char *src)
 }
 
 static void
-add_ip(struct dest *e, uint32_t ip)
+add_ip(struct dest *e, const struct cs_addr *ip)
 {
+	struct cs_addr a;
 	int i;
 
-	for (i = 0; i < e->nips; i++)
-		if (e->ips[i] == ip)
+	for (i = 0; i < e->nips; i++) {
+		dest_ip(e, i, &a);
+		if (addr_eq(&a, ip))
+			return;
+	}
+
+	/* the first IPv6 address: switch to the wide form */
+	if (!e->wide && !addr_is4(ip)) {
+		struct cs_addr *w = calloc(DEST_IPS, sizeof(*w));
+
+		if (!w)
 			return;
 
-	if (e->nips < DEST_IPS) {
-		e->ips[e->nips++] = ip;
+		for (i = 0; i < e->nips; i++)
+			addr_from4(&w[i], e->ips[i]);
+
+		e->wip = w;
+		e->wide = 1;
+	}
+
+	if (!e->wide) {
+		if (e->nips < DEST_IPS) {
+			e->ips[e->nips++] = addr_v4(ip);
+			return;
+		}
+
+		/* keep the most recent addresses */
+		memmove(&e->ips[0], &e->ips[1], (DEST_IPS - 1) * sizeof(e->ips[0]));
+		e->ips[DEST_IPS - 1] = addr_v4(ip);
 		return;
 	}
 
-	/* keep the most recent addresses */
-	memmove(&e->ips[0], &e->ips[1], (DEST_IPS - 1) * sizeof(e->ips[0]));
-	e->ips[DEST_IPS - 1] = ip;
+	if (e->nips < DEST_IPS) {
+		e->wip[e->nips++] = *ip;
+		return;
+	}
+
+	memmove(&e->wip[0], &e->wip[1], (DEST_IPS - 1) * sizeof(e->wip[0]));
+	e->wip[DEST_IPS - 1] = *ip;
 }
 
 void
@@ -698,11 +797,24 @@ store_account(struct device *d, const char *label, uint8_t proto,
               uint16_t port, uint32_t rip, uint64_t conns,
               uint64_t out, uint64_t in, time_t now)
 {
+	struct cs_addr a;
+
+	if (rip)
+		addr_from4(&a, rip);
+
+	store_account_addr(d, label, proto, port, rip ? &a : NULL, conns, out, in, now);
+}
+
+void
+store_account_addr(struct device *d, const char *label, uint8_t proto,
+                   uint16_t port, const struct cs_addr *rip, uint64_t conns,
+                   uint64_t out, uint64_t in, time_t now)
+{
 	char clean[LABEL_MAX];
 	struct dest *e;
 	struct portstat *p;
 	const char *name;
-	uint32_t x;
+	struct cs_addr x;
 
 	/* A counter dump of an idle flow, or the DESTROY of a flow whose bytes
 	 * an earlier dump already took, adds nothing: it must not create a row
@@ -713,7 +825,7 @@ store_account(struct device *d, const char *label, uint8_t proto,
 	sanitize(clean, sizeof(clean), label);
 
 	/* no name from DNS, but the device already has one for this address */
-	if (rip && label_ip(clean, &x) && x == rip && (name = dev_name_for_ip(d, rip)))
+	if (rip && label_addr(clean, &x) && addr_eq(&x, rip) && (name = dev_name_for_ip(d, rip)))
 		snprintf(clean, sizeof(clean), "%s", name);
 
 	d->conns += conns;
@@ -854,12 +966,12 @@ store_fold_ip_devices(struct table *t, fold_resolve_fn resolve,
 			d->via = via;
 
 			if (d->tracked) {
-				uint32_t rip;
+				struct cs_addr rip;
 				int k;
 
 				for (k = 0; k < d->ndest; k++)
-					if (label_ip(d->dest[k].label, &rip))
-						bare_note(d->id, rip);
+					if (label_addr(d->dest[k].label, &rip))
+						bare_note(d->id, &rip);
 			}
 
 			n++;
@@ -913,10 +1025,17 @@ store_mem(const struct table *t)
 	size_t m = t->cap * sizeof(void *);
 	int i;
 
-	for (i = 0; i < t->ndev; i++)
+	for (i = 0; i < t->ndev; i++) {
+		int j;
+
 		m += sizeof(struct device) +
 		     t->devs[i]->capdest * sizeof(struct dest) +
 		     t->devs[i]->capports * sizeof(struct portstat);
+
+		for (j = 0; j < t->devs[i]->ndest; j++)
+			if (t->devs[i]->dest[j].wide)
+				m += DEST_IPS * sizeof(struct cs_addr);
+	}
 
 	return m + dnsmap_mem();
 }
@@ -937,7 +1056,7 @@ typedef int (*emit_fn)(void *ctx, const char *line);
 static int
 dump_table(const struct table *t, const char *day, emit_fn emit, void *ctx)
 {
-	char line[512], id[32], ipb[INET_ADDRSTRLEN];
+	char line[512], id[32], ipb[INET6_ADDRSTRLEN];
 	int i, j, k, n, err;
 
 	snprintf(line, sizeof(line), "connstats-state 1 %s\n", day);
@@ -976,9 +1095,10 @@ dump_table(const struct table *t, const char *day, emit_fn emit, void *ctx)
 			             (long long)e->first, (long long)e->last, e->nips);
 
 			for (k = 0; k < e->nips; k++) {
-				struct in_addr a = { .s_addr = htonl(e->ips[k]) };
+				struct cs_addr a;
 
-				inet_ntop(AF_INET, &a, ipb, sizeof(ipb));
+				dest_ip(e, k, &a);
+				addr_str(&a, ipb, sizeof(ipb));
 				n += snprintf(line + n, sizeof(line) - n, " %s", ipb);
 			}
 
@@ -1124,7 +1244,7 @@ parse_line(struct table *t, struct pstate *ps, const char *line)
 		p = line + off;
 
 		for (i = 0; i < nips; i++) {
-			struct in_addr addr;
+			struct cs_addr addr;
 			const char *end;
 
 			while (*p == ' ')
@@ -1141,8 +1261,8 @@ parse_line(struct table *t, struct pstate *ps, const char *line)
 			c[end - p] = 0;
 			p = end;
 
-			if (inet_pton(AF_INET, c, &addr) == 1)
-				add_ip(e, ntohl(addr.s_addr));
+			if (addr_parse(c, &addr))
+				add_ip(e, &addr);
 		}
 	}
 	else if (line[0] == 'S') {

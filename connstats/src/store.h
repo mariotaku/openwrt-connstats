@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <time.h>
 
+#include "addr.h"
 #include "dnsmap.h"
 
 #define DEST_IPS	4
@@ -17,19 +18,35 @@
 #define BYP_N		3
 
 /* Device id: the MAC address as a 48 bit number (see ident.h for which MAC),
- * or (1ULL << 48 | ipv4) when no MAC identifies the device. */
+ * or (1ULL << 48 | ipv4) when no MAC identifies the device, or
+ * (1ULL << 49 | extender MAC) for the one bucket per MAC-rewriting extender
+ * that holds the IPv6 traffic that cannot be attributed to a device behind it
+ * (text form "v6:<extender MAC>"). */
 #define ID_IPFLAG	(1ULL << 48)
+#define ID_V6BUCKET	(1ULL << 49)
 
+/* Remote addresses seen under the label, the most recent DEST_IPS of them.
+ * A row that has only seen IPv4 addresses keeps them inline, 4 bytes each
+ * (`ips`, host order). The first IPv6 address turns the row `wide`: `wip` is
+ * then a heap array of DEST_IPS 16-byte addresses (IPv4 v4-mapped) holding
+ * all of them, freed with the row (dest_release). Read them with dest_ip(). */
 struct dest {
 	uint32_t hash;
 	char label[LABEL_MAX];
 	uint8_t proto;
+	uint8_t wide;
 	uint16_t port;
 	uint8_t nips;
-	uint32_t ips[DEST_IPS];		/* host order */
+	union {
+		uint32_t ips[DEST_IPS];
+		struct cs_addr *wip;
+	};
 	uint64_t conns, bytes_out, bytes_in;
 	time_t first, last;
 };
+
+/* address number k (0 <= k < e->nips) of a row */
+void dest_ip(const struct dest *e, int k, struct cs_addr *out);
 
 struct portstat {
 	uint8_t proto;
@@ -69,12 +86,20 @@ bool store_id_parse(const char *s, uint64_t *id);
 struct device *store_find(struct table *t, uint64_t id);
 struct device *store_get(struct table *t, uint64_t id, uint32_t ip, time_t now, bool *created);
 
+/* `rip` (NULL: none) is the remote address, of either family */
+void store_account_addr(struct device *d, const char *label, uint8_t proto,
+                        uint16_t port, const struct cs_addr *rip, uint64_t conns,
+                        uint64_t out, uint64_t in, time_t now);
+/* the same for an IPv4 remote address in host order (0: none) */
 void store_account(struct device *d, const char *label, uint8_t proto,
                    uint16_t port, uint32_t rip, uint64_t conns,
                    uint64_t out, uint64_t in, time_t now);
 void store_bypass(struct device *d, uint32_t flag, const char *reason);
 
-/* Destinations first seen as a bare IP address get their name later.
+/* Destinations first seen as a bare IP address (IPv4 dotted quad or IPv6 in
+ * the compressed form of inet_ntop) get their name later. The DNS names known
+ * today are IPv4 only: bare IPv6 rows are named only from the device's own
+ * named rows that list the address.
  * Immediate: a DNS answer says `client` looked up `name` for `rip`; every row
  * of that client's device labelled "<rip>" is renamed (merged into an existing
  * row of that name). Returns the number of rows renamed. */
@@ -85,8 +110,8 @@ int store_relabel_ip(uint32_t client, uint32_t rip, const char *name);
 typedef const char *(*relabel_lookup_fn)(uint32_t client, uint32_t rip, void *ctx);
 int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
 
-/* called by the sweep for every address that still has no name in today's
- * table (the reverse DNS lookup hooks in here) */
+/* called by the sweep for every IPv4 address that still has no name in
+ * today's table (the reverse DNS lookup hooks in here) */
 extern void (*store_bare_hook)(uint32_t rip);
 
 extern unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;

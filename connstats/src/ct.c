@@ -19,7 +19,7 @@
 
 /* Adapted from nlbwmon (https://github.com/jow-/nlbwmon), nfnetlink.c:
  * NEW/DESTROY event subscription and the periodic CT_GET_CTRZERO dump,
- * both on libnl-tiny. Changes: IPv4 only, a dedicated socket for the dump,
+ * both on libnl-tiny. Changes: IPv4 and IPv6, a dedicated socket for the dump,
  * results are handed to a callback instead of a database, big-endian values
  * are converted to host order here. */
 
@@ -78,19 +78,29 @@ static struct nla_policy ct_counters_policy[CTA_COUNTERS_MAX+1] = {
 };
 
 static bool
-parse_addrs_v4(struct nlattr **tuple, uint32_t *saddr, uint32_t *daddr)
+parse_addrs(struct nlattr **tuple, struct cs_addr *saddr, struct cs_addr *daddr, bool *v6)
 {
 	struct nlattr *addrs[CTA_IP_MAX + 1];
 
 	if (nla_parse_nested(addrs, CTA_IP_MAX, tuple[CTA_TUPLE_IP], ct_ip_policy))
 		return false;
 
-	if (!addrs[CTA_IP_V4_SRC] || !addrs[CTA_IP_V4_DST])
-		return false;		/* IPv6 is not handled */
+	if (addrs[CTA_IP_V4_SRC] && addrs[CTA_IP_V4_DST]) {
+		addr_from4(saddr, ntohl(nla_get_u32(addrs[CTA_IP_V4_SRC])));
+		addr_from4(daddr, ntohl(nla_get_u32(addrs[CTA_IP_V4_DST])));
+		*v6 = false;
+		return true;
+	}
 
-	*saddr = ntohl(nla_get_u32(addrs[CTA_IP_V4_SRC]));
-	*daddr = ntohl(nla_get_u32(addrs[CTA_IP_V4_DST]));
-	return true;
+	if (addrs[CTA_IP_V6_SRC] && addrs[CTA_IP_V6_DST] &&
+	    nla_len(addrs[CTA_IP_V6_SRC]) >= 16 && nla_len(addrs[CTA_IP_V6_DST]) >= 16) {
+		addr_from6(saddr, nla_data(addrs[CTA_IP_V6_SRC]));
+		addr_from6(daddr, nla_data(addrs[CTA_IP_V6_DST]));
+		*v6 = true;
+		return true;
+	}
+
+	return false;
 }
 
 static bool
@@ -140,9 +150,10 @@ parse_event(void *reply, int len, enum flow_kind kind)
 	static struct nlattr *attr[__CTA_MAX + 1];
 	static struct nlattr *tuple[CTA_TUPLE_MAX + 1];
 	struct ct_flow f;
-	uint32_t saddr, daddr;
+	struct cs_addr saddr, daddr;
 	uint16_t port;
 	uint8_t proto;
+	bool v6;
 
 	for (hdr = reply; nlmsg_ok(hdr, len); hdr = nlmsg_next(hdr, &len)) {
 		gnlh = nlmsg_data(hdr);
@@ -155,13 +166,14 @@ parse_event(void *reply, int len, enum flow_kind kind)
 		    nla_parse_nested(tuple, CTA_TUPLE_MAX, attr[CTA_TUPLE_ORIG], ct_tuple_policy))
 			continue;
 
-		if (!parse_addrs_v4(tuple, &saddr, &daddr) ||
+		if (!parse_addrs(tuple, &saddr, &daddr, &v6) ||
 		    !parse_proto_port(tuple, &proto, &port))
 			continue;
 
 		memset(&f, 0, sizeof(f));
 		f.src = saddr;
 		f.dst = daddr;
+		f.v6 = v6;
 		f.proto = proto;
 		f.dport = port;
 		f.out_bytes = parse_bytes(attr[CTA_COUNTERS_ORIG]);
@@ -170,6 +182,8 @@ parse_event(void *reply, int len, enum flow_kind kind)
 		f.id = attr[CTA_ID] ? ntohl(nla_get_u32(attr[CTA_ID])) : 0;
 
 		cs_stat_flows++;
+		if (v6)
+			cs_stat_flows6++;
 		flow_cb(&f);
 	}
 }

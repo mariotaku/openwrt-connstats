@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: ISC */
-/* Device identity resolution: DHCP lease MAC, else unique ARP MAC, else IP. */
+/* Device identity resolution: DHCP lease MAC, else unique ARP MAC, else IP
+ * (IPv4); the neighbour MAC with the extender rules of ident.h (IPv6). */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,13 @@ struct alias {
 
 static struct alias *aliases;
 static size_t n_aliases, cap_aliases;
+
+/* MACs seen fronting leased devices (MAC-rewriting extenders), sticky for the
+ * life of the process: an extender whose clients have all gone quiet is
+ * still an extender when an IPv6 neighbour entry shows up with its MAC */
+#define MAX_EXT 16
+static uint64_t ext_macs[MAX_EXT];
+static unsigned int n_ext;
 
 static char lease_path[160] = CS_LEASE_FILE;
 static bool lease_sig_valid;
@@ -220,7 +228,7 @@ ident_host_add(const char *name, const char *macs, const char *ip)
 	if (macs) {
 		snprintf(buf, sizeof(buf), "%s", macs);
 		for (tok = strtok_r(buf, " \t,", &save); tok; tok = strtok_r(NULL, " \t,", &save)) {
-			if (h->nmac < 4 && store_id_parse(tok, &id) && !(id & ID_IPFLAG))
+			if (h->nmac < 4 && store_id_parse(tok, &id) && !(id & (ID_IPFLAG | ID_V6BUCKET)))
 				h->mac[h->nmac++] = id;
 		}
 	}
@@ -301,7 +309,7 @@ ident_alias_add(const char *mac, const char *name)
 	uint64_t id;
 	size_t i;
 
-	if (!mac || !name || !store_id_parse(mac, &id) || (id & ID_IPFLAG))
+	if (!mac || !name || !store_id_parse(mac, &id) || (id & (ID_IPFLAG | ID_V6BUCKET)))
 		return;
 
 	a.mac = id;
@@ -390,7 +398,7 @@ leases_load(void)
 		if (sscanf(line, "%lu %31s %31s %63s", &exp, mac, ip, host) != 4)
 			continue;
 
-		if (!store_id_parse(mac, &id) || (id & ID_IPFLAG) ||
+		if (!store_id_parse(mac, &id) || (id & (ID_IPFLAG | ID_V6BUCKET)) ||
 		    !store_id_parse(ip, &a) || !(a & ID_IPFLAG))
 			continue;
 
@@ -518,6 +526,31 @@ via_is_self(uint64_t id, uint64_t via)
 }
 
 static void
+ext_note(uint64_t mac)
+{
+	unsigned int i;
+
+	for (i = 0; i < n_ext; i++)
+		if (ext_macs[i] == mac)
+			return;
+
+	if (n_ext < MAX_EXT)
+		ext_macs[n_ext++] = mac;
+}
+
+static bool
+ext_has(uint64_t mac)
+{
+	unsigned int i;
+
+	for (i = 0; i < n_ext; i++)
+		if (ext_macs[i] == mac)
+			return true;
+
+	return false;
+}
+
+static void
 rebuild(void)
 {
 	size_t i, n = neigh_count();
@@ -562,6 +595,8 @@ rebuild(void)
 			e->via = e->arp != e->lease ? e->arp : 0;
 			if (e->via && via_is_self(e->id, e->via))
 				e->via = 0;
+			if (e->via)
+				ext_note(e->via);
 		}
 		else if ((m = mac_find(e->arp, false)) && m->n == 1) {
 			e->id = e->arp;
@@ -619,6 +654,130 @@ ident_resolve(uint32_t ip, uint64_t *via)
 
 	*via = 0;
 	return ID_IPFLAG | ip;
+}
+
+/* ---- IPv6 ----------------------------------------------------------- */
+
+/* a MAC of a lease, a static host or an alias */
+static bool
+mac_known(uint64_t mac)
+{
+	size_t i;
+	unsigned int j;
+
+	for (i = 0; i < n_leases; i++)
+		if (leases[i].id == mac)
+			return true;
+
+	for (i = 0; i < n_shosts; i++)
+		for (j = 0; j < shosts[i].nmac; j++)
+			if (shosts[i].mac[j] == mac)
+				return true;
+
+	for (i = 0; i < n_aliases; i++)
+		if (aliases[i].mac == mac)
+			return true;
+
+	return false;
+}
+
+/* The MAC embedded in a modified EUI-64 interface identifier (ff:fe in the
+ * middle, universal/local bit flipped back), 0 if there is none. */
+uint64_t
+ident_eui64_mac(const uint8_t ip[16])
+{
+	uint8_t m[6];
+
+	if (ip[11] != 0xff || ip[12] != 0xfe)
+		return 0;
+
+	m[0] = ip[8] ^ 0x02;
+	m[1] = ip[9];
+	m[2] = ip[10];
+	m[3] = ip[13];
+	m[4] = ip[14];
+	m[5] = ip[15];
+
+	return mac_id(m);
+}
+
+/* identity of an IPv6 source whose neighbour MAC is `mac`, see ident.h */
+static uint64_t
+classify6(const uint8_t ip[16], uint64_t mac, uint64_t *via)
+{
+	uint64_t e;
+
+	*via = 0;
+
+	if (!ext_has(mac))
+		return mac;
+
+	/* behind a MAC-rewriting extender: only the address itself can say who
+	 * it is, and only when it embeds the MAC of a device we know */
+	e = ident_eui64_mac(ip);
+	if (e && mac_known(e)) {
+		/* the extender's own EUI-64 address embeds its own MAC */
+		*via = e == mac ? 0 : mac;
+		return e;
+	}
+
+	return ID_V6BUCKET | mac;
+}
+
+uint64_t
+ident_resolve6(const uint8_t ip[16], uint64_t *via)
+{
+	uint8_t mac[6];
+
+	*via = 0;
+
+	if (!built)
+		sync(false);
+
+	if (!neigh6_find(ip, mac)) {
+		/* a new neighbour? re-dump, at most once a second */
+		if (cs_mono() - last_sync < 1)
+			return 0;
+
+		sync(true);
+
+		if (!neigh6_find(ip, mac))
+			return 0;
+	}
+
+	return classify6(ip, mac_id(mac), via);
+}
+
+struct ip6s {
+	uint64_t id;
+	uint8_t (*out)[16];
+	int max, n;
+};
+
+static void
+ip6s_cb(const uint8_t ip[16], const uint8_t mac[6], void *arg)
+{
+	struct ip6s *l = arg;
+	uint64_t via, id;
+
+	/* global unicast only (2000::/3) */
+	if (l->n >= l->max || (ip[0] & 0xe0) != 0x20)
+		return;
+
+	id = classify6(ip, mac_id(mac), &via);
+	if (id == l->id)
+		memcpy(l->out[l->n++], ip, 16);
+}
+
+int
+ident_ip6s(uint64_t id, uint8_t out[][16], int max)
+{
+	struct ip6s l = { .id = id, .out = out, .max = max };
+
+	if (!(id & ID_IPFLAG))
+		neigh6_foreach(ip6s_cb, &l);
+
+	return l.n;
 }
 
 const char *
