@@ -27,7 +27,7 @@ The conntrack code is derived from [nlbwmon](https://github.com/jow-/nlbwmon) by
 - libnl-tiny + libubox, no libnetfilter-conntrack.
 - Subscription to the conntrack NEW and DESTROY multicast groups, handled from uloop.
 - The periodic `IPCTNL_MSG_CT_GET_CTRZERO` dump, which returns the counters and zeroes them in one step, so every read is a delta.
-- The convention that a NEW event counts one connection and a DESTROY event or dump only adds bytes.
+- The convention that a NEW event counts one connection and a DESTROY event or dump only adds bytes. A DESTROY or dump that adds no bytes (an idle flow, or a flow in TIME_WAIT whose bytes an earlier dump already took) is ignored: it creates no device or row and does not move `last_seen`, which is therefore the last time something was counted.
 - The RTM_GETNEIGH based IP to MAC lookup.
 
 Changes: IPv4 only, a separate netlink socket for the dump (nlbwmon shares one with the events), flows are handed to a callback, and the whole neighbour table is cached with one dump per second at most instead of one dump per lookup. The 1 MiB receive buffer for the event socket is requested within `net.core.rmem_max` first and then raised with `SO_RCVBUFFORCE` (the daemon runs as root); if that fails the clamp is logged at info level.
@@ -53,7 +53,7 @@ Conntrack only knows IP addresses. To label destinations with the name the clien
 - The output chain catches replies of dnsmasq, the forward chain catches replies for clients that use an outside resolver. UDP only.
 - The daemon reads the NFLOG group over a plain `AF_NETLINK/NETLINK_NETFILTER` socket (about 100 lines in `nflog.c`) rather than libnetfilter-log, which would add roughly 20 KB and two dependencies for nothing. Only DNS replies ever reach userspace.
 - `dnsparse.c` parses the reply with `dn_expand()` from libc. Every A/AAAA record whose owner name leads back to the first question name through the CNAME records is mapped to that question name. Unrelated records are ignored.
-- The mapping is kept per client and globally, each bounded to 4096 entries (LRU) with a 24 h maximum age regardless of TTL. A destination is labelled with the name that device looked up for that IP, else the global mapping, else the IP.
+- The mapping is kept per client and globally, each bounded to 4096 entries (LRU) with a 24 h maximum age regardless of TTL. It is held in memory only. A destination is labelled with the name that device looked up for that IP, else the global mapping, else the name of the device's most recently seen row that already lists that IP among its remote IPs, else the IP. The third step matters because the rows outlive the map: after a restart (the map is empty, the rows are loaded) or once an entry has aged out, a flow that is still open would otherwise be counted under its bare address next to its own named row.
 - A label is fixed when the row is created, so a flow that was already open when the daemon started, or that was opened from the device's own DNS cache, first appears as a bare IP. Such rows are renamed later, see "Relabelling of bare-IP destinations".
 
 ### DNS-bypass flag
@@ -89,7 +89,7 @@ Unselected devices are dropped right after identity resolution and nothing about
 A row whose label is a bare IP address means no name was known for it when the row was created. Names that arrive later are applied to those rows, today's table only (finished days in `history_dir` are never rewritten, and today's table is relabelled before it is written at midnight):
 
 - Immediately: when a DNS answer says client C looked up name N for IPv4 address X, C's device rows labelled `X` are renamed to N. If a row (N, protocol, port) already exists it absorbs the old one: counters are summed, `first_seen` is the minimum, `last_seen` the maximum, remote IPs are united up to four. The match is found through a hash set of (device, remote IP) pairs that is filled whenever a bare-IP row is created, so an answer for an address nobody holds a bare row for costs one hash probe. Entries that went stale (row evicted, device gone) cost one failed row scan and are dropped when they outnumber the live bare rows.
-- Periodic sweep: once per `refresh_interval`, after the conntrack dump (and before the midnight write), every bare-IP row is looked up in the DNS maps (the device's own first, then the global map built from every client's answers) and relabelled the same way. It is a bounded pass over at most `max_devices` x `max_dest_per_device` rows, and allocates nothing when nothing matches.
+- Periodic sweep: once per `refresh_interval`, after the conntrack dump (and before the midnight write), every bare-IP row is looked up in the DNS maps (the device's own first, then the global map built from every client's answers, then the device's named rows that list the address) and relabelled the same way. A bare row with no connections and no bytes, as 0.1.0-r4 and older left after a restart, only gives its addresses to the named row; its timestamps are dropped. It is a bounded pass over at most `max_devices` x `max_dest_per_device` rows, and allocates nothing when nothing matches.
 
 ubus `status` reports `relabelled_rows`, `relabel_merged_rows` and `bare_ip_index`.
 

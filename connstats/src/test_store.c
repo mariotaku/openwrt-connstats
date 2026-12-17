@@ -310,31 +310,33 @@ static void test_relabel(void)
 	/* rename into an existing named row: merge */
 	store_account(d, "5.6.7.8", 17, 53, RIP(5, 6, 7, 8), 1, 1, 1, 90);
 	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 1), 4, 400, 4000, 50);
-	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 2), 0, 0, 0, 300);
-	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 3), 0, 0, 0, 300);
-	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 4), 0, 0, 0, 300);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 2), 0, 1, 0, 300);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 3), 0, 1, 0, 300);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 4), 0, 1, 0, 300);
 	before = d->ndest;
 	CHECK(count_label(d, "5.6.7.8") == 2);
 	CHECK(store_relabel_ip(0x0a000005, RIP(5, 6, 7, 8), "eight.example") == 2);
 	CHECK(count_label(d, "5.6.7.8") == 0);
 	CHECK(d->ndest == before - 1);			/* tcp/443 merged, udp/53 renamed */
 	e = find_row(d, "eight.example", 6, 443);
-	CHECK(e && e->conns == 1 + 4 && e->bytes_out == 5 + 400 && e->bytes_in == 5 + 4000);
+	CHECK(e && e->conns == 1 + 4 && e->bytes_out == 5 + 400 + 3 && e->bytes_in == 5 + 4000);
 	CHECK(e && e->first == 50 && e->last == 300);
 	CHECK(e && e->nips == DEST_IPS);
 	CHECK(find_row(d, "eight.example", 17, 53) != NULL);
 	CHECK(count_label(d, "eight.example") == 2);
 	CHECK(store_bare_index_count() == 1);
 	/* totals are untouched by relabelling */
-	CHECK(d->conns == 2 + 1 + 1 + 1 + 1 + 1 + 4 + 0 + 0 + 0 && d->bytes_out == 100 + 10 + 1 + 5 + 1 + 1 + 400);
+	CHECK(d->conns == 2 + 1 + 1 + 1 + 1 + 1 + 4 + 0 + 0 + 0 && d->bytes_out == 100 + 10 + 1 + 5 + 1 + 1 + 400 + 3);
 
 	/* sweep: the bare row of d2 (1.2.3.4) is not named for its client
-	 * (the lookup only knows client 10.0.0.5), a new bare row for d is */
+	 * (the lookup only knows client 10.0.0.5); a new flow of d to 1.2.3.4
+	 * does not open a bare row at all, d already has four.example for it */
 	store_account(d, "1.2.3.4", 6, 8080, RIP(1, 2, 3, 4), 1, 1, 1, 400);
 	store_account(d, "7.7.7.7", 6, 443, RIP(7, 7, 7, 7), 1, 1, 1, 400);
 	store_account(d2, "5.6.7.8", 6, 443, RIP(5, 6, 7, 8), 1, 1, 1, 400);
 	store_account(d2, "eight.example", 6, 443, RIP(5, 6, 7, 8), 1, 2, 2, 500);
-	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 2);
+	CHECK(count_label(d, "1.2.3.4") == 0);
+	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 1);
 	CHECK(count_label(d, "1.2.3.4") == 0 && find_row(d, "four.example", 6, 8080));
 	CHECK(count_label(d, "7.7.7.7") == 1);
 	CHECK(count_label(d2, "1.2.3.4") == 1);
@@ -373,6 +375,168 @@ static void test_relabel(void)
 	/* the index follows the table: a reset clears it */
 	store_reset(t, true, 0);
 	CHECK(store_bare_index_count() == 0);
+}
+
+/*
+ * Regression: a client kept bare-IP rows with conns 0, 0 B, next to the
+ * named rows that already held those addresses, first seen at a daemon
+ * restart and last seen 120 s later (TCP TIME_WAIT).
+ *
+ * The DNS map lives in memory only; the rows are saved and loaded. After a
+ * restart a flow that is still in conntrack is seen by the first dump (zero
+ * delta: the old daemon's final dump zeroed it, and with saved state it is
+ * not counted as a connection) and by its DESTROY (zero delta again), and
+ * both looked up an empty map, so they were accounted under the bare address.
+ * No DNS answer follows (the device has its address), so nothing renamed them.
+ *
+ * The daemon's side is modelled as on_flow() does it: the label is the DNS
+ * map's name, else the bare address; a DNS answer updates the map and calls
+ * store_relabel_ip(); the refresh timer runs the sweep with the same map.
+ */
+static struct { uint32_t client, rip; const char *name; } fake_map[8];
+static int fake_n;
+
+static const char *fake_lookup(uint32_t client, uint32_t rip, void *ctx)
+{
+	int i;
+
+	(void)ctx;
+	for (i = 0; i < fake_n; i++)
+		if (fake_map[i].client == client && fake_map[i].rip == rip)
+			return fake_map[i].name;
+
+	return NULL;
+}
+
+/* nflog.c handle_dns(): map first, then rename rows opened before the answer */
+static void fake_dns(uint32_t client, uint32_t rip, const char *name)
+{
+	fake_map[fake_n].client = client;
+	fake_map[fake_n].rip = rip;
+	fake_map[fake_n].name = name;
+	fake_n++;
+	store_relabel_ip(client, rip, name);
+}
+
+/* main.c on_flow() for a remote destination */
+static void fake_flow(uint64_t id, uint32_t src, uint32_t dst, uint16_t port, bool is_new,
+                      uint64_t out, uint64_t in, time_t now)
+{
+	struct device *d = store_get(store_main(), id, src, now, NULL);
+	const char *label = fake_lookup(src, dst, NULL);
+	char ipb[16];
+
+	if (!label) {
+		snprintf(ipb, sizeof(ipb), "%u.%u.%u.%u", dst >> 24, (dst >> 16) & 0xff,
+		         (dst >> 8) & 0xff, dst & 0xff);
+		label = ipb;
+	}
+
+	store_account(d, label, 6, port, dst, is_new ? 1 : 0, out, in, now);
+}
+
+static void test_restart_bare_rows(const char *tmpdir)
+{
+	const uint64_t dev = 0x020000000001ULL;
+	const uint32_t cli = 0xc0a80114;			/* 192.168.1.20 */
+	const uint32_t s3a = RIP(203, 0, 113, 10), s3b = RIP(203, 0, 113, 11);
+	const char *s3 = "data.example.com";
+	struct table *t = store_main();
+	struct device *d;
+	struct dest *e;
+	char path[300], day[9];
+
+	cfg.max_devices = 16;
+	cfg.max_dest = 64;
+	store_reset(t, true, 0);
+	fake_n = 0;
+
+	/* run 1: answer, NEW, bytes from a dump; the second address' NEW comes
+	 * before its answer is read (NFLOG flushes every 200 ms), so its row is
+	 * bare for a moment and is renamed into the named one by the answer */
+	fake_dns(cli, s3a, s3);
+	fake_flow(dev, cli, s3a, 443, true, 0, 0, 1000);
+	fake_flow(dev, cli, s3b, 443, true, 0, 0, 1001);
+	fake_dns(cli, s3b, s3);
+	fake_flow(dev, cli, s3a, 443, false, 500000, 20000, 1005);
+	fake_flow(dev, cli, s3b, 443, false, 300000, 9000, 1005);
+
+	d = store_find(t, dev);
+	CHECK(d && d->ndest == 1);
+	e = d ? find_row(d, s3, 6, 443) : NULL;
+	CHECK(e && e->conns == 2 && e->bytes_out == 800000 && e->nips == 2);
+	CHECK(e && e->first == 1000 && e->last == 1005);
+	CHECK(store_bare_index_count() == 0);
+
+	/* both flows close; the stop-time dump finds them in TIME_WAIT with
+	 * nothing new and zeroes them; state is saved */
+	fake_flow(dev, cli, s3a, 443, false, 0, 0, 1008);
+	fake_flow(dev, cli, s3b, 443, false, 0, 0, 1008);
+	snprintf(path, sizeof(path), "%s/restart-state", tmpdir);
+	CHECK(store_save(t, path, "20261217") == 0);
+
+	/* run 2: empty table and DNS map, state loaded */
+	store_reset(t, true, 0);
+	fake_n = 0;
+	CHECK(store_load(t, path, day) == 1);
+	d = store_find(t, dev);
+	CHECK(d && d->ndest == 1);
+
+	/* first dump (saved state: not counted as connections, zero delta),
+	 * the sweep, then the DESTROY events 120 s later, zero delta */
+	fake_flow(dev, cli, s3a, 443, false, 0, 0, 1008);
+	fake_flow(dev, cli, s3b, 443, false, 0, 0, 1008);
+	store_relabel_sweep(t, fake_lookup, NULL);
+	fake_flow(dev, cli, s3a, 443, false, 0, 0, 1128);
+	fake_flow(dev, cli, s3b, 443, false, 0, 0, 1128);
+	store_relabel_sweep(t, fake_lookup, NULL);
+
+	d = store_find(t, dev);
+	CHECK(d && count_label(d, "203.0.113.10") == 0);
+	CHECK(d && count_label(d, "203.0.113.11") == 0);
+	CHECK(d && d->ndest == 1);
+	e = d ? find_row(d, s3, 6, 443) : NULL;
+	CHECK(e && e->conns == 2 && e->bytes_out == 800000 && e->bytes_in == 29000);
+	CHECK(e && e->last == 1005);		/* events that added nothing do not touch it */
+	CHECK(d && d->nports == 1 && d->ports[0].conns == 2);
+
+	/* a flow to a known address that is still busy after the restart: its
+	 * bytes go to the named row, under the name, for any port */
+	fake_flow(dev, cli, s3a, 443, false, 1000, 100, 1200);
+	fake_flow(dev, cli, s3b, 443, true, 0, 0, 1210);
+	fake_flow(dev, cli, s3b, 8443, true, 10, 10, 1220);
+	d = store_find(t, dev);
+	CHECK(d && count_label(d, "203.0.113.10") == 0 && count_label(d, "203.0.113.11") == 0);
+	e = d ? find_row(d, s3, 6, 443) : NULL;
+	CHECK(e && e->conns == 3 && e->bytes_out == 801000 && e->last == 1210);
+	CHECK(d && find_row(d, s3, 6, 8443) != NULL);
+	CHECK(store_bare_index_count() == 0);
+
+	/* an address nobody named stays bare */
+	fake_flow(dev, cli, RIP(198, 51, 100, 7), 8883, true, 0, 0, 1300);
+	CHECK(d && count_label(d, "198.51.100.7") == 1);
+
+	/* state written by 0.1.0-r4 already holds the leftover zero rows: the
+	 * sweep folds them into the named row without moving its last_seen */
+	{
+		struct table old = { 0 };
+		struct device *o = store_get(&old, dev, cli, 1400, NULL);
+
+		store_account(o, "203.0.113.10", 6, 443, s3a, 1, 0, 0, 1400);
+		o->dest[0].conns = 0;		/* as r4 left it: conns 0, 0 B */
+		o->conns = 0;
+		store_merge_table(t, &old);	/* the state file loader's path */
+		store_free(&old);
+	}
+	CHECK(count_label(d, "203.0.113.10") == 1);
+	store_relabel_sweep(t, fake_lookup, NULL);
+	CHECK(count_label(d, "203.0.113.10") == 0);
+	e = find_row(d, s3, 6, 443);
+	CHECK(e && e->conns == 3 && e->last == 1210);
+	CHECK(count_label(d, "198.51.100.7") == 1);
+
+	unlink(path);
+	store_reset(t, true, 0);
 }
 
 static uint32_t rnd_state = 12345;
@@ -431,6 +595,7 @@ int main(void)
 	test_bounds_and_roundtrip(dir);
 	test_history(dir);
 	test_relabel();
+	test_restart_bare_rows(dir);
 	test_size(dir);
 
 	{

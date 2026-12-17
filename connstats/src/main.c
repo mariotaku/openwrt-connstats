@@ -218,6 +218,11 @@ on_flow(const struct ct_flow *f)
 	if (!remote && !(dns && !is_router(f->dst)))
 		return;
 
+	/* a dump or DESTROY with no new bytes adds nothing (its NEW counted the
+	 * connection, and flagged any bypass): no device, row or last_seen */
+	if (!f->is_new && !f->out_bytes && !f->in_bytes)
+		return;
+
 	/* lease MAC, else unique ARP MAC, else the address (hash lookup) */
 	id = ident_resolve(f->src, &via);
 

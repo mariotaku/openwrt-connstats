@@ -333,10 +333,47 @@ label_ip(const char *l, uint32_t *ip)
 	return true;
 }
 
+/* A non-IP label under which this device already accounts `rip`: the most
+ * recently seen row that has the address in its list. The DNS map is not
+ * saved and its entries age out, while the rows are kept; without this a
+ * flow that outlives its map entry (daemon restart, 24 h age, LRU) would be
+ * accounted under the bare address next to its own named row. */
+static const char *
+dev_name_for_ip(const struct device *d, uint32_t rip)
+{
+	const struct dest *best = NULL;
+	uint32_t x;
+	int i, k;
+
+	for (i = 0; i < d->ndest; i++) {
+		const struct dest *e = &d->dest[i];
+
+		for (k = 0; k < e->nips; k++)
+			if (e->ips[k] == rip)
+				break;
+
+		if (k == e->nips || label_ip(e->label, &x))
+			continue;
+
+		if (!best || e->last > best->last)
+			best = e;
+	}
+
+	return best ? best->label : NULL;
+}
+
 static void
 dest_merge(struct dest *e, const struct dest *o)
 {
 	int k;
+
+	/* a row that holds nothing (left by 0.1.0-r4 and older, see
+	 * store_account) only contributes its addresses */
+	if (!o->conns && !o->bytes_out && !o->bytes_in) {
+		for (k = 0; k < o->nips; k++)
+			add_ip(e, o->ips[k]);
+		return;
+	}
 
 	e->conns += o->conns;
 	e->bytes_out += o->bytes_out;
@@ -461,6 +498,8 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 				continue;
 
 			name = lookup(d->ip, rip, ctx);
+			if (!name)
+				name = dev_name_for_ip(d, rip);
 			if (!name) {
 				bare++;
 				continue;
@@ -656,8 +695,20 @@ store_account(struct device *d, const char *label, uint8_t proto,
 	char clean[LABEL_MAX];
 	struct dest *e;
 	struct portstat *p;
+	const char *name;
+	uint32_t x;
+
+	/* A counter dump of an idle flow, or the DESTROY of a flow whose bytes
+	 * an earlier dump already took, adds nothing: it must not create a row
+	 * or move last_seen. (The connection was counted by its NEW event.) */
+	if (!conns && !out && !in)
+		return;
 
 	sanitize(clean, sizeof(clean), label);
+
+	/* no name from DNS, but the device already has one for this address */
+	if (rip && label_ip(clean, &x) && x == rip && (name = dev_name_for_ip(d, rip)))
+		snprintf(clean, sizeof(clean), "%s", name);
 
 	d->conns += conns;
 	d->bytes_out += out;
