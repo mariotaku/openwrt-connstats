@@ -111,4 +111,4 @@ Today's table lives in memory as before. At local midnight the daemon writes the
 
 ## Credit
 
-The conntrack engine (`ct.c`, `neigh.c`) is derived from nlbwmon, Copyright (c) 2016-2017 Jo-Philipp Wich, ISC licence. The rest of connstats is under the same licence.
+The conntrack engine (`ct.c`, `neigh.c`) is derived from nlbwmon, Copyright (c) 2016-2017 Jo-Philipp Wich, ISC licence. The rest of connstats is under the same licence. See [LICENSE](LICENSE).
