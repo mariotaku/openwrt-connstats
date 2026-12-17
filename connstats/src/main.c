@@ -631,6 +631,7 @@ main(int argc, char **argv)
 {
 	sigset_t set;
 	int err;
+	bool loaded = false;
 
 	(void)argc;
 	(void)argv;
@@ -681,8 +682,9 @@ main(int argc, char **argv)
 	{
 		char saved[9] = "";
 
-		if (store_load(store_main(), CS_STATE_FILE, saved) < 0 && cfg.persist_path[0])
-			store_load(store_main(), cfg.persist_path, saved);
+		loaded = store_load(store_main(), CS_STATE_FILE, saved) >= 0;
+		if (!loaded && cfg.persist_path[0])
+			loaded = store_load(store_main(), cfg.persist_path, saved) >= 0;
 
 		/* the data belongs to an earlier day: it becomes history */
 		if (saved[0] && strcmp(saved, cur_day))
@@ -704,8 +706,11 @@ main(int argc, char **argv)
 	save_timer.cb = save_cb;
 	persist_timer.cb = persist_cb;
 
-	/* first dump: zero the counters and pick up flows that already exist */
-	ct_dump();
+	/* first dump: zero the counters and pick up flows that already exist.
+	 * Without saved state nobody has counted them (their NEW predates the
+	 * daemon), so each counts as one connection; with saved state they were
+	 * counted before the restart and only add bytes. */
+	ct_dump_count(!loaded);
 	leases_apply();
 	schedule_timers();
 

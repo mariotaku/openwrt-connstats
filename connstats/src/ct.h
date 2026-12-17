@@ -21,6 +21,8 @@ int ct_connect(int bufsize, ct_flow_cb cb);
 
 /* dump and zero all counters (IPCTNL_MSG_CT_GET_CTRZERO) */
 int ct_dump(void);
+/* as ct_dump(), but every flow found counts as one connection */
+int ct_dump_count(bool count_flows);
 
 void ct_close(void);
 

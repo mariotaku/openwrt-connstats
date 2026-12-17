@@ -27,7 +27,9 @@ return view.extend({
 			uci.load('connstats'),
 			cs.devices(this.days).catch(function() { return null; }),
 			cs.status().catch(function() { return null; }),
-			network.getHostHints().catch(function() { return null; })
+			network.getHostHints().catch(function() { return null; }),
+			cs.leases(),
+			this.routerIPs()
 		]);
 	},
 
@@ -53,58 +55,86 @@ return view.extend({
 		return cs.reset().then(L.bind(function() { return this.refresh(); }, this));
 	},
 
-	buildRows: function(devices, hints) {
-		var seen = {}, rows = [], self = this;
+	/* the addresses of the router itself, from the network state LuCI already loaded */
+	routerIPs: function() {
+		return network.getNetworks().then(function(nets) {
+			var ips = [];
+
+			nets.forEach(function(n) { ips = ips.concat(cs.addrsOf(n.getIPAddrs())); });
+
+			return ips;
+		}).catch(function() { return []; });
+	},
+
+	buildRows: function(devices, ctx) {
+		var seen = {}, self = this;
 
 		(devices || []).forEach(function(d) { seen[d.mac] = true; });
 
 		/* devices selected in the config that have no data (yet) */
 		var extra = listedMacs().filter(function(m) { return !seen[m]; }).map(function(m) {
 			return {
-				mac: m, ip: '', hostname: hints ? (hints.getHostnameByMACAddr(m) || '') : '',
+				mac: m, ip: '', hostname: '',
 				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
 				dns_bypass: false, dns_bypass_reason: '', nodata: true
 			};
 		});
 
-		rows = (devices || []).concat(extra);
-		rows.sort(function(a, b) { return (b.bytes || 0) - (a.bytes || 0); });
+		var items = (devices || []).concat(extra).map(function(d) {
+			var id = cs.identity(d, ctx);
 
-		return rows.map(function(d) {
-			var tracked = isTracked(d.mac),
-			    name = d.hostname || (hints ? hints.getHostnameByMACAddr(d.mac) : '') || '?',
-			    cb = E('input', { type: 'checkbox', 'class': 'cbi-input-checkbox' });
+			return { d: d, id: id, tracked: !id.noMac && isTracked(d.mac) };
+		});
 
-			cb.checked = tracked;
-			cb.addEventListener('change', function() {
+		/* tracked devices first, then the untracked ones; most bytes first in each */
+		items.sort(function(a, b) {
+			if (a.tracked != b.tracked)
+				return a.tracked ? -1 : 1;
+
+			return (b.d.bytes || 0) - (a.d.bytes || 0);
+		});
+
+		return items.map(function(it) {
+			var d = it.d, id = it.id,
+			    mute = function(n) {
+				return it.tracked ? n : E('span', { 'style': 'opacity:.55' }, n);
+			    },
+			    cb = E('input', { type: 'checkbox', 'class': 'cbi-input-checkbox' }),
+			    title = d.nodata ? id.title : E('a', { href: cs.deviceURL(d.mac, self.days) }, id.title);
+
+			cb.checked = it.tracked;
+
+			if (id.noMac) {
 				cb.disabled = true;
-				self.toggleTracked(d.mac, cb.checked);
-			});
+				cb.title = _('Selection works by MAC address; this device has none');
+			}
+			else {
+				cb.addEventListener('change', function() {
+					cb.disabled = true;
+					self.toggleTracked(d.mac, cb.checked);
+				});
+			}
 
 			return [
-				d.nodata ? name : E('a', { href: cs.deviceURL(d.mac, self.days) }, name),
-				E('span', {}, [ d.mac, cs.viaNote(d) ]),
-				d.ip || '-',
-				'%d'.format(d.conns),
-				'%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in)),
-				'%d'.format(d.destinations),
-				d.dns_bypass
+				[ id.title.toLowerCase(), mute(E('div', {}, [ title, cs.identityLine(id) ])) ],
+				[ String(d.conns || 0), mute('%d'.format(d.conns || 0)) ],
+				[ String(d.bytes || 0), mute('%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in))) ],
+				[ String(d.destinations || 0), mute('%d'.format(d.destinations || 0)) ],
+				[ d.dns_bypass ? '1' : '0', d.dns_bypass
 					? E('span', {
 						'style': 'background:#f0ad4e;color:#fff;padding:2px 6px;border-radius:3px',
 						'title': d.dns_bypass_reason || _('DNS bypass')
 					}, _('DNS bypass'))
-					: '',
-				cb
+					: '' ],
+				[ it.tracked ? '1' : '0', cb ]
 			];
 		});
 	},
 
-	renderTable: function(devices, hints) {
+	renderTable: function(devices, ctx) {
 		var table = E('table', { 'class': 'table', 'id': 'cs-devices' }, [
 			E('tr', { 'class': 'tr table-titles' }, [
-				E('th', { 'class': 'th' }, _('Hostname')),
-				E('th', { 'class': 'th' }, _('MAC address')),
-				E('th', { 'class': 'th' }, _('IP address')),
+				E('th', { 'class': 'th' }, _('Device')),
 				E('th', { 'class': 'th' }, _('Connections')),
 				E('th', { 'class': 'th' }, _('Bytes (out / in)')),
 				E('th', { 'class': 'th' }, _('Destinations')),
@@ -113,12 +143,12 @@ return view.extend({
 			])
 		]);
 
-		cbi_update_table(table, this.buildRows(devices, hints), E('em', _('No data collected yet.')));
+		cbi_update_table(table, this.buildRows(devices, ctx), E('em', _('No data collected yet.')));
 
 		return table;
 	},
 
-	fill: function(box, devices, status, hints) {
+	fill: function(box, devices, status) {
 		var head;
 
 		if (!status) {
@@ -131,7 +161,7 @@ return view.extend({
 			.format(status.mode == 'include' ? _('include only listed devices') : _('exclude listed devices'),
 			        status.devices, status.destinations, cs.bytes(status.memory_estimate)));
 
-		dom.content(box, [ head, this.renderTable(devices, hints) ]);
+		dom.content(box, [ head, this.renderTable(devices, cs.context(this.leases, this.routers, this.hints)) ]);
 	},
 
 	refresh: function() {
@@ -139,12 +169,15 @@ return view.extend({
 
 		return Promise.all([
 			cs.devices(self.days).catch(function() { return null; }),
-			cs.status().catch(function() { return null; })
+			cs.status().catch(function() { return null; }),
+			cs.leases()
 		]).then(function(res) {
 			var box = document.getElementById('cs-box');
 
+			self.leases = res[2];
+
 			if (box)
-				self.fill(box, res[0], res[1], self.hints);
+				self.fill(box, res[0], res[1]);
 		});
 	},
 
@@ -153,7 +186,9 @@ return view.extend({
 		    self = this;
 
 		this.hints = data[3];
-		this.fill(box, data[1], data[2], data[3]);
+		this.leases = data[4];
+		this.routers = data[5];
+		this.fill(box, data[1], data[2]);
 
 		poll.add(function() { return self.refresh(); }, 10);
 

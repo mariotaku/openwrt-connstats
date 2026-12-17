@@ -197,13 +197,15 @@ handle_event(struct uloop_fd *fd UNUSED, unsigned int ev UNUSED)
 }
 
 static int
-handle_dump(struct nl_msg *msg, void *arg UNUSED)
+handle_dump(struct nl_msg *msg, void *arg)
 {
 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+	const bool *count_flows = arg;
 
 	/* a dump only adds the bytes counted since the last zeroing; the
-	 * connection itself was counted on its NEW event */
-	parse_event(hdr, hdr->nlmsg_len, false);
+	 * connection itself was counted on its NEW event, unless the caller
+	 * says the flows were never counted (first dump without saved state) */
+	parse_event(hdr, hdr->nlmsg_len, *count_flows);
 	return NL_SKIP;
 }
 
@@ -334,6 +336,12 @@ ct_close(void)
 int
 ct_dump(void)
 {
+	return ct_dump_count(false);
+}
+
+int
+ct_dump_count(bool count_flows)
+{
 	struct nl_msg *req = NULL;
 	struct nl_cb *cb = NULL;
 	struct nlattr *tuple, *ip, *proto;
@@ -379,7 +387,7 @@ ct_dump(void)
 	nla_nest_end(req, proto);
 	nla_nest_end(req, tuple);
 
-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, handle_dump, NULL);
+	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, handle_dump, &count_flows);
 	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, handle_finish, &err);
 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, handle_ack, &err);
 	nl_cb_set(cb, NL_CB_SEQ_CHECK, NL_CB_CUSTOM, handle_seq, NULL);

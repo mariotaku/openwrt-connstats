@@ -3,6 +3,7 @@
 'require poll';
 'require ui';
 'require dom';
+'require network';
 'require view.connstats.common as cs';
 
 function destTable(rows, empty) {
@@ -66,6 +67,18 @@ return view.extend({
 	},
 
 	fetch: function() {
+		var ctxp = Promise.all([
+			cs.leases(),
+			network.getNetworks().then(function(nets) {
+				var ips = [];
+
+				nets.forEach(function(n) { ips = ips.concat(cs.addrsOf(n.getIPAddrs())); });
+
+				return ips;
+			}).catch(function() { return []; }),
+			network.getHostHints().catch(function() { return null; })
+		]).then(function(r) { return cs.context(r[0], r[1], r[2]); });
+
 		if (!this.mac)
 			return Promise.all([ cs.devices(this.days).catch(function() { return []; }) ]);
 
@@ -73,7 +86,8 @@ return view.extend({
 			cs.devices(this.days).catch(function() { return []; }),
 			cs.top(this.mac, 'bytes', 25, this.days).catch(function() { return null; }),
 			cs.top(this.mac, 'conns', 25, this.days).catch(function() { return null; }),
-			cs.ports(this.mac, this.days).catch(function() { return []; })
+			cs.ports(this.mac, this.days).catch(function() { return []; }),
+			ctxp
 		]);
 	},
 
@@ -95,8 +109,10 @@ return view.extend({
 				_('No statistics are stored for %s.').format(mac));
 		}
 
+		var id = cs.identity(dev, data[4]);
+
 		nodes.push(E('p', {}, [
-			E('strong', {}, dev.hostname || '?'), ' - ', dev.mac, ' - ', dev.ip || '-', cs.viaNote(dev) || E('br'),
+			E('strong', {}, id.title), cs.identityLine(id),
 			_('%d connections, %s out, %s in, %d destinations. First seen %s, last seen %s.')
 				.format(dev.conns, cs.bytes(dev.bytes_out), cs.bytes(dev.bytes_in),
 				        dev.destinations, cs.time(dev.first_seen), cs.time(dev.last_seen))
@@ -104,7 +120,7 @@ return view.extend({
 
 		if (dev.dns_bypass)
 			nodes.push(E('div', { 'class': 'alert-message warning' },
-				_('This device bypasses the router DNS: %s').format(dev.dns_bypass_reason)));
+				_('This device bypasses the router DNS: %s').format(dev.dns_bypass_reason || '-')));
 
 		nodes.push(E('h3', _('Top destinations by traffic')));
 		nodes.push(destTable(data[1].destinations, _('No data collected yet.')));
