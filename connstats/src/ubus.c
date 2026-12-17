@@ -14,6 +14,7 @@
 #include "store.h"
 #include "ident.h"
 #include "history.h"
+#include "flowset.h"
 
 extern struct ubus_context *cs_ubus_ctx;
 
@@ -93,7 +94,7 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u32(&b, "destinations", store_ndest_total(store_main()));
 	blobmsg_add_u32(&b, "dns_entries", dnsmap_count_client());
 	blobmsg_add_u32(&b, "dns_global_entries", dnsmap_count_global());
-	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()));
+	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem());
 	blobmsg_add_u64(&b, "conntrack_events", cs_stat_ct_events);
 	blobmsg_add_u64(&b, "conntrack_dumps", cs_stat_ct_dumps);
 	blobmsg_add_u64(&b, "flows", cs_stat_flows);
@@ -101,6 +102,8 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u64(&b, "dns_answers", cs_stat_dns_answers);
 	blobmsg_add_u64(&b, "relabelled_rows", store_stat_relabelled);
 	blobmsg_add_u64(&b, "relabel_merged_rows", store_stat_merged);
+	blobmsg_add_u64(&b, "folded_ghost_rows", store_stat_folded);
+	blobmsg_add_u64(&b, "flows_remembered", flowset_count());
 	blobmsg_add_u32(&b, "bare_ip_index", store_bare_index_count());
 	blobmsg_add_u32(&b, "nflog_group", cfg.nflog_group);
 	blobmsg_add_u32(&b, "max_devices", cfg.max_devices);
@@ -420,6 +423,7 @@ cs_reset(struct ubus_context *ctx UNUSED, struct ubus_object *obj UNUSED,
 	}
 	else {
 		store_reset(store_main(), true, 0);
+		flowset_clear();
 	}
 
 	return 0;

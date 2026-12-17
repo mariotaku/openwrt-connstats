@@ -584,6 +584,130 @@ static void test_size(const char *tmpdir)
 	store_free(&t);
 }
 
+
+/* ---- ghost IP-keyed rows ------------------------------------------- */
+
+#define IPKEY(ip) (ID_IPFLAG | (ip))
+
+static uint64_t fold_map_ip[8], fold_map_id[8];
+static int fold_map_n;
+
+static uint64_t fold_resolve(uint32_t ip, uint64_t *via, void *ctx)
+{
+	int i;
+
+	(void)ctx;
+	*via = 0;
+	for (i = 0; i < fold_map_n; i++)
+		if (fold_map_ip[i] == ip)
+			return fold_map_id[i];
+
+	return IPKEY(ip);
+}
+
+static bool fold_keep_all(uint64_t id) { (void)id; return true; }
+static bool fold_keep_none(uint64_t id) { (void)id; return false; }
+
+static void test_fold_ghosts(void)
+{
+	const uint32_t ip1 = 0x0a000014, ip2 = 0x0a000015, ip3 = 0x0a000016, router = 0x0a000001;
+	const uint64_t mac1 = 0x020000000011ULL, mac2 = 0x020000000012ULL;
+	struct table *t = store_main();
+	struct device *d, *g;
+	struct dest *e;
+
+	cfg.max_devices = 16;
+	cfg.max_dest = 64;
+	store_reset(t, true, 0);
+	fold_map_n = 0;
+
+	/* the MAC row and its ghost on the same address, both with data */
+	d = store_get(t, mac1, ip1, 1000, NULL);
+	store_account(d, "a.example", 6, 443, 0x01010101, 1, 100, 200, 1000);
+	g = store_get(t, IPKEY(ip1), ip1, 900, NULL);
+	store_account(g, "a.example", 6, 443, 0x01010102, 2, 10, 20, 900);
+	store_account(g, "b.example", 17, 53, 0x01010103, 1, 5, 5, 950);
+	store_bypass(g, BYP_DNS, "dns:192.0.2.53");
+
+	/* an empty ghost, one that is not resolved, the router's own row,
+	 * and one whose identity is not wanted */
+	store_get(t, IPKEY(ip2), ip2, 900, NULL);
+	g = store_get(t, IPKEY(ip3), ip3, 900, NULL);
+	store_account(g, "c.example", 6, 443, 0x01010104, 1, 1, 1, 900);
+	g = store_get(t, IPKEY(router), router, 900, NULL);
+	store_account(g, "r.example", 6, 443, 0x01010105, 1, 1, 1, 900);
+
+	fold_map_ip[0] = ip1; fold_map_id[0] = mac1;
+	fold_map_ip[1] = ip2; fold_map_id[1] = mac2;
+	fold_map_ip[2] = router; fold_map_id[2] = 0;	/* router: left alone */
+	fold_map_n = 3;
+
+	CHECK(t->ndev == 5);
+	CHECK(store_fold_ip_devices(t, fold_resolve, fold_keep_all, NULL) == 2);
+	CHECK(t->ndev == 3);
+
+	d = store_find(t, mac1);
+	CHECK(d && d->conns == 4 && d->bytes_out == 115 && d->bytes_in == 225);
+	CHECK(d && d->first == 900 && d->last == 1000);
+	CHECK(d && d->ndest == 2);
+	e = d ? find_dest(d, "a.example") : NULL;
+	CHECK(e && e->conns == 3 && e->bytes_out == 110 && e->nips == 2);
+	e = d ? find_dest(d, "b.example") : NULL;
+	CHECK(e && e->conns == 1 && e->proto == 17);
+	CHECK(d && (d->bypass & BYP_DNS) && !strcmp(d->reason[0], "dns:192.0.2.53"));
+	CHECK(!store_find(t, IPKEY(ip1)));
+	CHECK(!store_find(t, IPKEY(ip2)));		/* empty ghost dropped */
+	CHECK(!store_find(t, mac2));			/* ... not turned into a row */
+	CHECK(store_find(t, IPKEY(ip3)));		/* still itself */
+	g = store_find(t, IPKEY(router));
+	CHECK(g && g->conns == 1 && g->ndest == 1);	/* router untouched */
+
+	/* a second pass changes nothing */
+	CHECK(store_fold_ip_devices(t, fold_resolve, fold_keep_all, NULL) == 0);
+
+	/* ghost with data and no MAC row yet: it takes the MAC as its key */
+	fold_map_ip[3] = ip3; fold_map_id[3] = mac2; fold_map_n = 4;
+	CHECK(store_fold_ip_devices(t, fold_resolve, fold_keep_all, NULL) == 1);
+	CHECK(t->ndev == 3);
+	d = store_find(t, mac2);
+	CHECK(d && d->conns == 1 && d->ip == ip3 && find_dest(d, "c.example"));
+	CHECK(!store_find(t, IPKEY(ip3)));
+
+	/* identity excluded by the selection: the ghost goes */
+	g = store_get(t, IPKEY(ip2), ip2, 900, NULL);
+	store_account(g, "d.example", 6, 443, 0x01010106, 1, 1, 1, 900);
+	CHECK(store_fold_ip_devices(t, fold_resolve, fold_keep_none, NULL) == 1);
+	CHECK(!store_find(t, IPKEY(ip2)) && t->ndev == 3);
+
+	store_reset(t, true, 0);
+}
+
+/* main.c drops flows sourced from a router address in on_flow() (not unit
+ * testable: it needs netlink) and purges old router rows with store_purge;
+ * this covers the purge */
+static bool purge_not_router(uint64_t id)
+{
+	return !((id & ID_IPFLAG) && (uint32_t)id == 0xc0000201);
+}
+
+static void test_router_row_purge(void)
+{
+	struct table *t = store_main();
+	struct device *d;
+
+	store_reset(t, true, 0);
+	d = store_get(t, IPKEY(0xc0000201), 0xc0000201, 100, NULL);
+	store_account(d, "z.example", 17, 9993, 0x01010101, 1, 1, 0, 100);
+	d = store_get(t, IPKEY(0xc0000214), 0xc0000214, 100, NULL);
+	store_account(d, "z.example", 6, 443, 0x01010101, 1, 1, 1, 100);
+	store_get(t, 0x020000000021ULL, 0xc0000215, 100, NULL);
+	store_purge(t, purge_not_router);
+	CHECK(t->ndev == 2);
+	CHECK(!store_find(t, IPKEY(0xc0000201)));
+	CHECK(store_find(t, IPKEY(0xc0000214)) && store_find(t, 0x020000000021ULL));
+	store_reset(t, true, 0);
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -597,6 +721,8 @@ int main(void)
 	test_relabel();
 	test_restart_bare_rows(dir);
 	test_size(dir);
+	test_fold_ghosts();
+	test_router_row_purge();
 
 	{
 		char cmd[400];

@@ -26,6 +26,7 @@
 
 #include "connstats.h"
 #include "ct.h"
+#include "flowset.h"
 #include "ident.h"
 #include "dohlist.h"
 #include "nflog.h"
@@ -188,6 +189,7 @@ on_flow(const struct ct_flow *f)
 	bool dot = f->proto == 6 && f->dport == 853;
 	bool doh = tcpudp && f->dport == 443 && doh_match(f->dst);
 	bool remote;
+	unsigned conns;
 	uint64_t id, via;
 	struct device *d;
 	bool created;
@@ -197,14 +199,25 @@ on_flow(const struct ct_flow *f)
 	if (!cs_is_lan(f->src))
 		return;
 
+	/* the router's own traffic is out of scope (what leaves from a LAN
+	 * address of the router is mostly its own daemons' probes) */
+	if (is_router(f->src))
+		return;
+
 	remote = is_remote(f->dst);
 
 	if (!remote && !(dns && !is_router(f->dst)))
 		return;
 
+	/* 1 for a NEW event, or for a flow whose NEW was never seen (it predates
+	 * the daemon, the table was reset since, or the event was lost) the
+	 * first time bytes show up; else 0 */
+	conns = f->id ? flowset_event(f->kind, f->id, f->out_bytes || f->in_bytes) :
+	        f->kind == FLOW_NEW;
+
 	/* a dump or DESTROY with no new bytes adds nothing (its NEW counted the
 	 * connection, and flagged any bypass): no device, row or last_seen */
-	if (!f->is_new && !f->out_bytes && !f->in_bytes)
+	if (!conns && !f->out_bytes && !f->in_bytes)
 		return;
 
 	/* lease MAC, else unique ARP MAC, else the address (hash lookup) */
@@ -245,7 +258,7 @@ on_flow(const struct ct_flow *f)
 		}
 
 		store_account(d, label, f->proto, f->dport, f->dst,
-		              f->is_new ? 1 : 0, f->out_bytes, f->in_bytes, wall);
+		              conns, f->out_bytes, f->in_bytes, wall);
 	}
 }
 
@@ -600,6 +613,35 @@ do_save(void)
 		fprintf(stderr, "connstats: cannot save %s: %s\n", CS_STATE_FILE, strerror(-err));
 }
 
+/* Fold the IP-keyed rows whose address resolves to a MAC identity by now
+ * (the lease or ARP entry was missing when the device was first seen). The
+ * router's own address never resolves to a MAC and is left alone. */
+static uint64_t
+fold_resolve(uint32_t ip, uint64_t *via, void *ctx UNUSED)
+{
+	if (is_router(ip))
+		return 0;
+
+	return ident_resolve(ip, via);
+}
+
+/* an address-keyed row of the router itself (older versions counted them) */
+static bool
+keep_not_router(uint64_t id)
+{
+	return !((id & ID_IPFLAG) && is_router((uint32_t)id));
+}
+
+static void
+fold_ghosts(void)
+{
+	store_purge(store_main(), keep_not_router);
+	int n = store_fold_ip_devices(store_main(), fold_resolve, cs_selected, NULL);
+
+	if (n)
+		cs_log_info("folded %d address-keyed device row(s) into their MAC identity", n);
+}
+
 static void
 refresh_cb(struct uloop_timeout *t)
 {
@@ -615,6 +657,7 @@ refresh_cb(struct uloop_timeout *t)
 
 	ident_poll();
 	hosts_poll();
+	fold_ghosts();
 	leases_apply();
 	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 
@@ -681,6 +724,7 @@ close_day(const char *day)
 		        day, strerror(-err));
 
 	store_reset(store_main(), true, 0);
+	flowset_clear();		/* live flows count once in the new day */
 }
 
 static void
@@ -742,7 +786,7 @@ main(int argc, char **argv)
 {
 	sigset_t set;
 	int err;
-	bool loaded = false;
+	bool loaded = false, have_state = false;
 
 	(void)argc;
 	(void)argv;
@@ -816,6 +860,13 @@ main(int argc, char **argv)
 		/* the data belongs to an earlier day: it becomes history */
 		if (saved[0] && strcmp(saved, cur_day))
 			close_day(saved);
+
+		/* a ghost row saved earlier may resolve by now */
+		fold_ghosts();
+
+		/* flows that live across the restart were counted before it
+		 * when there is state to add to */
+		have_state = loaded && store_main()->ndev;
 	}
 
 	history_prune();
@@ -834,10 +885,12 @@ main(int argc, char **argv)
 	persist_timer.cb = persist_cb;
 
 	/* first dump: zero the counters and pick up flows that already exist.
-	 * Without saved state nobody has counted them (their NEW predates the
-	 * daemon), so each counts as one connection; with saved state they were
-	 * counted before the restart and only add bytes. */
-	ct_dump_count(!loaded);
+	 * With saved state they were counted before the restart: they are only
+	 * remembered and add bytes. Without it nobody has counted them (their
+	 * NEW predates the daemon), so each counts as one connection. */
+	flowset_adopt(have_state);
+	ct_dump();
+	flowset_adopt(false);
 	leases_apply();
 	schedule_timers();
 

@@ -85,8 +85,20 @@ int store_relabel_ip(uint32_t client, uint32_t rip, const char *name);
 typedef const char *(*relabel_lookup_fn)(uint32_t client, uint32_t rip, void *ctx);
 int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
 
-extern unsigned long store_stat_relabelled, store_stat_merged;
+extern unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
 size_t store_bare_index_count(void);
+
+/* Ghost rows: a device keyed by its address (ID_IPFLAG) whose address now
+ * resolves to a non-address identity. `resolve` returns that identity (0 to
+ * leave the row alone, e.g. the router's own address; an ID_IPFLAG result
+ * leaves it alone too) and fills *via. A row that holds nothing is dropped,
+ * so is one whose identity `keep` rejects; otherwise it is folded into the
+ * identity's device (counters summed, destinations and ports merged), or
+ * simply takes the identity as its key when that device does not exist.
+ * Returns the number of rows folded, re-keyed or dropped. */
+typedef uint64_t (*fold_resolve_fn)(uint32_t ip, uint64_t *via, void *ctx);
+int store_fold_ip_devices(struct table *t, fold_resolve_fn resolve,
+                          bool (*keep)(uint64_t id), void *ctx);
 
 void store_reset(struct table *t, bool all, uint64_t id);
 void store_purge(struct table *t, bool (*keep)(uint64_t id));

@@ -13,7 +13,7 @@
 #include "store.h"
 
 struct table store_today;
-unsigned long store_stat_relabelled, store_stat_merged;
+unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
 
 struct table *
 store_main(void)
@@ -762,6 +762,115 @@ store_reset(struct table *t, bool all, uint64_t id)
 			i++;
 		}
 	}
+}
+
+/* Move what a device holds into another one (the ghost row of an address
+ * that resolved to a MAC identity only later). */
+static void
+dev_fold(struct device *to, const struct device *from)
+{
+	int i, k;
+
+	to->conns += from->conns;
+	to->bytes_out += from->bytes_out;
+	to->bytes_in += from->bytes_in;
+
+	if (from->first < to->first)
+		to->first = from->first;
+	if (from->last > to->last)
+		to->last = from->last;
+
+	for (k = 0; k < BYP_N; k++) {
+		uint32_t flag = 1u << k;
+
+		if ((from->bypass & flag) && !(to->bypass & flag))
+			memcpy(to->reason[k], from->reason[k], sizeof(to->reason[k]));
+	}
+	to->bypass |= from->bypass;
+
+	for (i = 0; i < from->ndest; i++) {
+		const struct dest *o = &from->dest[i];
+		struct dest *e;
+
+		if (!o->conns && !o->bytes_out && !o->bytes_in)
+			continue;
+
+		e = dest_slot(to, o->label, o->proto, o->port, o->last);
+		if (e)
+			dest_merge(e, o);
+	}
+
+	for (i = 0; i < from->nports; i++) {
+		const struct portstat *o = &from->ports[i];
+		struct portstat *p = port_slot(to, o->proto, o->port);
+
+		if (p) {
+			p->conns += o->conns;
+			p->bytes_out += o->bytes_out;
+			p->bytes_in += o->bytes_in;
+		}
+	}
+}
+
+int
+store_fold_ip_devices(struct table *t, fold_resolve_fn resolve,
+                      bool (*keep)(uint64_t id), void *ctx)
+{
+	int i, n = 0;
+
+	for (i = 0; i < t->ndev; ) {
+		struct device *d = t->devs[i], *to = NULL;
+		uint64_t nid, via = 0;
+		bool empty, wanted;
+
+		if (!(d->id & ID_IPFLAG)) {
+			i++;
+			continue;
+		}
+
+		nid = resolve((uint32_t)d->id, &via, ctx);
+
+		/* not resolvable, the router itself, or still the address */
+		if (!nid || (nid & ID_IPFLAG)) {
+			i++;
+			continue;
+		}
+
+		empty = !d->conns && !d->bytes_out && !d->bytes_in;
+		wanted = !empty && keep(nid);
+
+		if (wanted)
+			to = store_find(t, nid);
+
+		if (wanted && !to) {
+			/* no row for the MAC yet: the ghost simply takes its key */
+			d->id = nid;
+			d->via = via;
+
+			if (d->tracked) {
+				uint32_t rip;
+				int k;
+
+				for (k = 0; k < d->ndest; k++)
+					if (label_ip(d->dest[k].label, &rip))
+						bare_note(d->id, rip);
+			}
+
+			n++;
+			i++;
+			continue;
+		}
+
+		if (to)
+			dev_fold(to, d);
+
+		dev_free(d);
+		t->devs[i] = t->devs[--t->ndev];
+		n++;
+	}
+
+	store_stat_folded += n;
+	return n;
 }
 
 void
