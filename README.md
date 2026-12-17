@@ -106,13 +106,13 @@ A device first seen when its address had no lease and no ARP entry is keyed by t
 
 Limits: a device that appeared under a MAC key and later shares that MAC with a second address (a client joins behind the same extender, no leases) switches to the address key from then on; what was counted before stays under the MAC. State saved by 0.1.0-r1 may hold one device that merged everything behind such an extender; it cannot be split, so clear it once with `ubus call connstats reset '{"mac":"<extender MAC>"}'`.
 
-Unselected devices are dropped right after identity resolution and nothing about them is stored except their presence timestamp (see "Presence: when was a device last seen"). With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. A config change (procd reload trigger, SIGHUP) purges devices that became unselected.
+Unselected devices are dropped right after identity resolution and nothing about them is stored except their presence entry (timestamp, address, last known name) (see "Presence: when was a device last seen"). With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. A config change (procd reload trigger, SIGHUP) purges devices that became unselected.
 
 ### Presence: when was a device last seen
 
 The daemon keeps one small map, `seen`, from device identity (the id `ident_resolve` gives: the lease or unique-ARP MAC, else the address key `no_mac`) to the unix time the device was last seen on the LAN and the address it had then. It covers every LAN device, tracked or not, and exists so that a UI can tell a device that left months ago from one that is online now.
 
-Privacy: for a device that is not selected, this timestamp and its last address are everything that is stored; no traffic, destination or byte count of it is ever kept. The router's own addresses are never entered, and entries for them are dropped.
+Privacy: for a device that is not selected, this timestamp, its last address and its last known name are everything that is stored; no traffic, destination or byte count of it is ever kept. The router's own addresses are never entered, and entries for them are dropped.
 
 Sources:
 
@@ -121,7 +121,13 @@ Sources:
 
 The newer time wins. A device with a MAC identity absorbs the entry its address had while the device was address-keyed. The map holds at most 1024 entries (16 bytes each in an open addressing table of 2048 slots, 32 KB, allocated on first use and counted in `memory_estimate`); when it is full the entry seen longest ago makes room for a newer one. Entries not seen for 30 days are dropped at every `refresh_interval`.
 
-It is saved in the state file with the devices (`S <id> <ip> <last_seen>` lines after the device lines, same header and version as before: an older reader skips those lines, and a state file without them loads with an empty map) and restored at start. The daily history files do not contain it. A full `reset` (no `mac`) clears the traffic statistics but not this map; midnight does not either.
+Last known name: whenever an entry is touched and the device has a name right now (`ident_name`: user alias, then static DHCP host, then lease hostname), that name is stored with the entry; a later touch of a device that has no name keeps the last one, and a different name replaces it. A name is sanitised like an alias (control characters, `"` and `\` become `_`, UTF-8 is kept, invalid bytes become `_`, surrounding blanks are trimmed) and cut at 63 bytes on a character boundary. The slots stay 16 bytes: names are separate small allocations (`strdup`), reached through a pointer array parallel to the slots that is allocated when the first name arrives and freed with the last one, so an entry without a name costs nothing. They are freed with the entry (expiry, eviction, folding) and counted in `memory_estimate` (pointer array plus the bytes of each name). A name only exists for as long as the entry does, so a device unseen for 30 days loses it with the entry. A device whose lease expired before this feature existed has no remembered name; names fill in as devices are touched while they still have one.
+
+Folding address-keyed touches: a device that is identified only by its address (`no_mac`) is, when a MAC entry's last address is the same address, taken to be that MAC device, and the touch updates the MAC entry (time if newer, address, name) instead of creating or updating an address-keyed one. This is an assumption, not a proof: a device behind a MAC-rewriting extender is identified by its lease MAC only while the lease exists, and afterwards the neighbour table shows the extender's MAC, so the same device would otherwise become a second, address-keyed entry. An address that answers without a lease where a MAC device last was is in practice that device; a different new device would get a lease and a MAC identity of its own. If two MAC entries last held the address the newer one takes it. When the MAC device later shows another address, the old one is no longer its own and an address-keyed touch for it makes an entry again. Address-keyed entries that already exist (loaded from a state file written by an older version, or left behind) are absorbed the same way when the MAC entry is touched with that address, when the state file is loaded in either line order, and in the sweep that runs with every expiry pass. The lookup "which MAC entry last held this address" is a scan of the table cached per address (32 entries, invalidated whenever an entry is added, removed or changes address), so an address-keyed device's flow events do not each scan it.
+
+In the LuCI untracked table the title of a row is, in order: the user alias, the current lease or static host name, the remembered name (shown slightly muted, tooltip "Last known name"), then the address.
+
+It is saved in the state file with the devices (`S <id> <ip> <last_seen>` lines after the device lines, same header and version as before) and restored at start. The line may carry the last known name as its remaining text: `S <id> <ip> <last_seen> <name>`, one blank after the time, the name to the end of the line (spaces and UTF-8 as they are, never a newline because the sanitising removes control characters). An older reader reads three fields with `sscanf` and ignores the rest, and a line without a name loads as before; a state file without S lines loads with an empty map. When a line is older than what the map already holds for the device, its name does not replace the newer one, so the order of the lines does not matter. The daily history files do not contain the map. A full `reset` (no `mac`) clears the traffic statistics but not this map; midnight does not either.
 
 ### Relabelling of bare-IP destinations
 
@@ -136,13 +142,13 @@ Rows labelled by an IP address still appear: for devices that never use plain DN
 
 ### Persistence
 
-State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port, and one per presence entry. A device line ends with its `via_mac` (`-` if none).
+State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port, and one per presence entry (with the last known name when there is one). A device line ends with its `via_mac` (`-` if none).
 
 ### ubus interface
 
 The `connstats` object has the methods `status`, `devices`, `top`, `ports`, `reset` and `seen`.
 
-`seen` takes no arguments and returns `{ "devices": [ { "mac", "ip", "last_seen", "age" } ] }` for every entry of the presence map: `mac` is the identity MAC, or the address with `no_mac: true` for an address-keyed device, `last_seen` is unix time and `age` the seconds since, at the time of the call. The `devices` method adds `last_present` (unix time, from the same map) to each row that has an entry; its `last_seen` keeps meaning the last time traffic was counted. `status` reports `seen_devices`.
+`seen` takes no arguments and returns `{ "devices": [ { "mac", "ip", "last_seen", "age", "name" } ] }` for every entry of the presence map: `mac` is the identity MAC, or the address with `no_mac: true` for an address-keyed device, `last_seen` is unix time and `age` the seconds since, at the time of the call, and `name` (only when there is one) the last known name of the device. An address-keyed touch folded into a MAC entry shows up as that MAC entry; there is nothing else to see of it. The `devices` method adds `last_present` (unix time, from the same map) to each row that has an entry; its `last_seen` keeps meaning the last time traffic was counted. `status` reports `seen_devices`.
 
 ### Daily history
 

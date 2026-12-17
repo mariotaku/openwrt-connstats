@@ -135,6 +135,10 @@ return view.extend({
 
 		/* devices the daemon has seen on the LAN (any address-keyed ones too) that
 		 * are not tracked and have no row; the router's own addresses never get here */
+		var staticName = {};
+
+		staticHosts().forEach(function(h) { staticName[h.mac] = h.name; });
+
 		(seenList || []).forEach(function(e) {
 			var m = String(e.mac).toLowerCase(), noMac = !!e.no_mac;
 
@@ -143,8 +147,8 @@ return view.extend({
 
 			known[m] = true;
 			extra.push({
-				mac: m, ip: cs.clean(e.ip), hostname: noMac ? '' : cs.aliasOf(m),
-				no_mac: noMac,
+				mac: m, ip: cs.clean(e.ip), hostname: noMac ? '' : (cs.aliasOf(m) || staticName[m] || ''),
+				no_mac: noMac, last_name: e.name,
 				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
 				dns_bypass: false, dns_bypass_reason: '', nodata: true, blank: true
 			});
@@ -164,9 +168,12 @@ return view.extend({
 		});
 
 		var items = (devices || []).concat(extra).map(function(d) {
-			var id = cs.identity(d, ctx);
+			var p = presence[String(d.mac).toLowerCase()];
 
-			var p = presence[String(d.mac).toLowerCase()],
+			if (p && p.name && !d.last_name)
+				d.last_name = p.name;
+
+			var id = cs.identity(d, ctx),
 			    ts = p ? p.last_seen : (d.last_present || 0),
 			    age = p ? p.age : (ts ? Math.max(0, Math.floor(Date.now() / 1000) - ts) : 0);
 
@@ -194,7 +201,9 @@ return view.extend({
 		return items.map(function(it) {
 			var d = it.d, id = it.id,
 			    cb = E('input', { type: 'checkbox', 'class': 'cbi-input-checkbox' }),
-			    title = d.nodata ? id.title : E('a', { href: cs.deviceURL(d.mac, self.days) }, id.title);
+			    attrs = id.remembered ? { 'style': 'opacity:.7', 'title': _('Last known name') } : {},
+			    title = d.nodata ? (id.remembered ? E('span', attrs, id.title) : id.title) :
+			            E('a', Object.assign({ href: cs.deviceURL(d.mac, self.days) }, attrs), id.title);
 
 			cb.checked = it.tracked;
 

@@ -1007,15 +1007,15 @@ struct seen_out {
 };
 
 static void
-seen_emit(uint64_t id, uint32_t ip, time_t last, void *arg)
+seen_emit(uint64_t id, uint32_t ip, time_t last, const char *name, void *arg)
 {
 	struct seen_out *o = arg;
-	char line[96];
+	char line[160];
 
 	if (o->err)
 		return;
 
-	seen_format(line, sizeof(line), id, ip, last);
+	seen_format(line, sizeof(line), id, ip, last, name);
 	o->err = o->emit(o->ctx, line);
 }
 

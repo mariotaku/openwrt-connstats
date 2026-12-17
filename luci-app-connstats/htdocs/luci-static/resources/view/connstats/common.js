@@ -87,7 +87,9 @@ return baseclass.extend({
 		return (v == '?' || v == '-' || v == 'null' || v == 'undefined') ? '' : v;
 	},
 
-	/* What to show for a device: { title, ip, mac, noMac, router, name, via, viaTitle }.
+	/* What to show for a device: { title, ip, mac, noMac, router, name, remembered, via, viaTitle }.
+	 * d.last_name is the name the daemon last saw the device with; it is only the title when
+	 * no current name exists (remembered is then true).
 	 * Hostname and IP fall back to the DHCP lease (by MAC, then by IP) and the
 	 * LuCI host hints; none of the fields is ever "null" or "?" */
 	identity: function(d, ctx) {
@@ -106,8 +108,12 @@ return baseclass.extend({
 		rv.nameSource = self.clean(d.name_source);
 		rv.ip = ip;
 		rv.router = !!(ip && ctx.routers[ip]);
-		rv.title = rv.router ? _('This router') : (name || ip || mac || _('Unknown device'));
-		rv.titleIsIp = !rv.router && !name && !!ip;
+		/* order: alias, current lease / static host name (all in `name`), then the name the
+		 * daemon remembers from when the device last had one (d.last_name) */
+		rv.remembered = !rv.router && !name && !!self.clean(d.last_name);
+		rv.title = rv.router ? _('This router') :
+		           (name || (rv.remembered ? self.clean(d.last_name) : '') || ip || mac || _('Unknown device'));
+		rv.titleIsIp = !rv.router && !name && !rv.remembered && !!ip;
 
 		if (d.via_mac) {
 			rv.via = self.clean(d.via_hostname) || d.via_mac;

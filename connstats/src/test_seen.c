@@ -123,7 +123,8 @@ static void test_expire_and_router(void)
 	seen_touch(ID_IPFLAG | IP(1), IP(1), NOW);		/* address-keyed router row */
 
 	n = seen_expire(NOW, drop_router);
-	CHECK(n == 3);
+	/* the address-keyed row of the router's address folded into MAC(1) */
+	CHECK(n == 2);
 	CHECK(seen_count() == 2);
 	CHECK(last_of(MAC(2)) == NOW - 10 && last_of(MAC(4)) == NOW - SEEN_TTL + 60);
 	CHECK(last_of(MAC(1)) == -1 && last_of(MAC(3)) == -1);
@@ -153,6 +154,239 @@ static void test_expire_and_router(void)
 	n = (int)seen_count();
 	CHECK(seen_expire(NOW + 2 * SEEN_TTL, NULL) == n);
 	CHECK(seen_count() == 0 && seen_mem() == 0);
+}
+
+static const char *name_of(uint64_t id)
+{
+	return seen_name(id);
+}
+
+static void test_names(void)
+{
+	size_t base;
+	char longname[200];
+
+	seen_clear();
+	CHECK(seen_mem() == 0 && seen_names() == 0);
+
+	/* an entry without a name costs nothing extra */
+	seen_touch(MAC(1), IP(1), NOW - 100);
+	CHECK(name_of(MAC(1)) == NULL && seen_mem() == SEEN_SLOTS * 16);
+	base = seen_mem();
+
+	/* a name is stored, counted, and kept when the device has none later */
+	seen_touch_name(MAC(1), IP(1), NOW - 90, "kitchen-tablet");
+	CHECK(name_of(MAC(1)) && !strcmp(name_of(MAC(1)), "kitchen-tablet"));
+	CHECK(seen_names() == 1 && seen_mem() > base);
+	seen_touch_name(MAC(1), IP(1), NOW - 80, NULL);
+	seen_touch_name(MAC(1), IP(1), NOW - 70, "");
+	CHECK(!strcmp(name_of(MAC(1)), "kitchen-tablet"));
+
+	/* a newer name overwrites it, even from an older touch (the name is the
+	 * current one) */
+	seen_touch_name(MAC(1), IP(1), NOW - 60, "Living room TV");
+	CHECK(!strcmp(name_of(MAC(1)), "Living room TV"));
+	CHECK(seen_names() == 1);
+
+	/* sanitised: control characters, quote, backslash; UTF-8 kept; trimmed */
+	seen_touch_name(MAC(2), IP(2), NOW, "  a\"b\\c\td  ");
+	CHECK(!strcmp(name_of(MAC(2)), "a_b_c_d"));
+	seen_touch_name(MAC(3), IP(3), NOW, "caf\xc3\xa9 \xe5\xb0\x8f\xe3\x81\xa8");
+	CHECK(!strcmp(name_of(MAC(3)), "caf\xc3\xa9 \xe5\xb0\x8f\xe3\x81\xa8"));
+	seen_touch_name(MAC(4), IP(4), NOW, "bad\xff" "byte");
+	CHECK(!strcmp(name_of(MAC(4)), "bad_byte"));
+
+	/* cut at 63 bytes on a character boundary */
+	memset(longname, 'x', sizeof(longname));
+	longname[sizeof(longname) - 1] = 0;
+	seen_touch_name(MAC(5), IP(5), NOW, longname);
+	CHECK(strlen(name_of(MAC(5))) == SEEN_NAME_MAX);
+	memset(longname, 'x', 62);
+	memcpy(longname + 62, "\xc3\xa9", 3);	/* 62 + 2 bytes: does not fit */
+	seen_touch_name(MAC(6), IP(6), NOW, longname);
+	CHECK(strlen(name_of(MAC(6))) == 62);
+
+	/* the name goes with the entry when it is dropped */
+	seen_touch_name(MAC(7), IP(7), NOW - SEEN_TTL - 10, "old-phone");
+	CHECK(seen_names() == 7);
+	CHECK(seen_expire(NOW, NULL) == 1);
+	CHECK(name_of(MAC(7)) == NULL && seen_names() == 6);
+
+	/* an empty map frees the name table too */
+	seen_clear();
+	CHECK(seen_names() == 0 && seen_mem() == 0);
+}
+
+static void test_name_eviction(void)
+{
+	char nm[32];
+	int i;
+
+	seen_clear();
+
+	/* a full map of named entries: eviction and update must neither leak nor
+	 * lose names (ASan checks the frees) */
+	for (i = 0; i < SEEN_MAX + 300; i++) {
+		snprintf(nm, sizeof(nm), "host-%d", i + 1);
+		seen_touch_name(MAC(i + 1), IP(1) + i, NOW - 100000 + i, nm);
+	}
+
+	CHECK(seen_count() == SEEN_MAX && seen_names() == SEEN_MAX);
+	CHECK(name_of(MAC(1)) == NULL && name_of(MAC(300)) == NULL);
+	CHECK(name_of(MAC(301)) && !strcmp(name_of(MAC(301)), "host-301"));
+	CHECK(!strcmp(name_of(MAC(SEEN_MAX + 300)), "host-1324"));
+
+	/* a device older than everything is rejected and its name freed */
+	seen_touch_name(MAC(9000), IP(9), NOW - 900000, "too-old");
+	CHECK(name_of(MAC(9000)) == NULL && seen_names() == SEEN_MAX);
+
+	/* thinning the map by expiry keeps every other name reachable */
+	CHECK(seen_expire(NOW + SEEN_TTL - 100000 + 500, NULL) > 0);
+	for (i = 0; i < SEEN_MAX + 300; i++) {
+		const char *g = name_of(MAC(i + 1));
+
+		if (g) {
+			snprintf(nm, sizeof(nm), "host-%d", i + 1);
+			CHECK(!strcmp(g, nm));
+		}
+	}
+
+	seen_clear();
+	CHECK(seen_names() == 0);
+}
+
+static void test_ip_fold(void)
+{
+	time_t t;
+	uint32_t ip;
+
+	seen_clear();
+
+	/* an address-keyed touch for the address a MAC device last held updates
+	 * that device and creates nothing */
+	seen_touch_name(MAC(1), IP(21), NOW - 3600, "extender-client");
+	seen_touch_name(ID_IPFLAG | IP(21), IP(21), NOW - 10, NULL);
+	CHECK(seen_count() == 1);
+	CHECK(!seen_get(ID_IPFLAG | IP(21), NULL, NULL));
+	CHECK(seen_get(MAC(1), &t, &ip) && t == NOW - 10 && ip == IP(21));
+	CHECK(!strcmp(name_of(MAC(1)), "extender-client"));
+
+	/* an older one does not move the time back */
+	seen_touch(ID_IPFLAG | IP(21), IP(21), NOW - 500);
+	CHECK(seen_count() == 1 && last_of(MAC(1)) == NOW - 10);
+
+	/* a name given with the address-keyed touch lands on the MAC entry */
+	seen_touch_name(ID_IPFLAG | IP(21), IP(21), NOW - 5, "renamed");
+	CHECK(!strcmp(name_of(MAC(1)), "renamed") && seen_count() == 1);
+
+	/* another address: its own entry */
+	seen_touch(ID_IPFLAG | IP(22), IP(22), NOW);
+	CHECK(seen_count() == 2 && last_of(ID_IPFLAG | IP(22)) == NOW);
+	CHECK(last_of(MAC(1)) == NOW - 5);
+
+	/* the MAC device moves to another address: the old address is no longer
+	 * its own, a touch for it makes an entry */
+	seen_touch(MAC(1), IP(23), NOW);
+	seen_touch(ID_IPFLAG | IP(21), IP(21), NOW);
+	CHECK(seen_count() == 3 && last_of(ID_IPFLAG | IP(21)) == NOW);
+	/* and the new address folds */
+	seen_touch(ID_IPFLAG | IP(23), IP(23), NOW + 5);
+	CHECK(seen_count() == 3 && last_of(MAC(1)) == NOW + 5);
+	CHECK(!seen_get(ID_IPFLAG | IP(23), NULL, NULL));
+
+	/* an address-keyed entry that exists before the MAC entry takes the
+	 * address is absorbed at the MAC touch, name included */
+	seen_clear();
+	seen_touch_name(ID_IPFLAG | IP(30), IP(30), NOW - 20, "ghost-name");
+	seen_touch(MAC(3), IP(30), NOW - 30);
+	CHECK(seen_count() == 1 && last_of(MAC(3)) == NOW - 20);
+	CHECK(name_of(MAC(3)) && !strcmp(name_of(MAC(3)), "ghost-name"));
+
+	/* the expiry pass (which also sweeps for leftovers) leaves folded maps alone */
+	seen_clear();
+	seen_touch(MAC(4), IP(40), NOW - 100);
+	seen_touch(MAC(5), IP(41), NOW - 100);
+	seen_touch(ID_IPFLAG | IP(41), IP(41), NOW - 50);	/* folds into MAC(5) */
+	CHECK(seen_count() == 2 && last_of(MAC(5)) == NOW - 50);
+	CHECK(seen_expire(NOW, NULL) == 0);
+
+	seen_clear();
+}
+
+static void test_name_roundtrip(const char *dir)
+{
+	struct table *t = store_main();
+	char path[300], day[9] = "", line[200];
+	FILE *f;
+
+	seen_clear();
+	seen_touch_name(MAC(1), IP(1), NOW - 5, "Living room TV");
+	seen_touch_name(MAC(2), IP(2), NOW - 6, "caf\xc3\xa9 \xe5\xb0\x8f");
+	seen_touch(MAC(3), IP(3), NOW - 7);
+	seen_touch_name(ID_IPFLAG | IP(4), IP(4), NOW - 8, "bare-ip box");
+
+	snprintf(path, sizeof(path), "%s/names", dir);
+	CHECK(store_save(t, path, "20260101") == 0);
+
+	f = fopen(path, "r");
+	CHECK(f != NULL);
+	if (f) {
+		int found = 0;
+
+		while (fgets(line, sizeof(line), f))
+			if (!strcmp(line, "S 02:00:00:00:00:01 167772161 1799999995 Living room TV\n"))
+				found++;
+			else if (!strcmp(line, "S 02:00:00:00:00:03 167772163 1799999993\n"))
+				found++;
+
+		fclose(f);
+		CHECK(found == 2);
+	}
+
+	seen_clear();
+	CHECK(store_load(t, path, day) >= 0);
+	CHECK(seen_count() == 4 && seen_names() == 3);
+	CHECK(!strcmp(name_of(MAC(1)), "Living room TV"));
+	CHECK(!strcmp(name_of(MAC(2)), "caf\xc3\xa9 \xe5\xb0\x8f"));
+	CHECK(name_of(MAC(3)) == NULL);
+	CHECK(!strcmp(name_of(ID_IPFLAG | IP(4)), "bare-ip box"));
+	CHECK(last_of(MAC(1)) == NOW - 5);
+
+	/* loading again does not duplicate or lose anything */
+	CHECK(store_load(t, path, NULL) >= 0);
+	CHECK(seen_count() == 4 && seen_names() == 3);
+	CHECK(!strcmp(name_of(MAC(1)), "Living room TV"));
+
+	/* old lines without a name still load; a trailing blank or CR is not a name */
+	f = fopen(path, "w");
+	fputs("connstats-state 1 20251231\n"
+	      "S 02:00:00:00:00:0a 167772170 1799999000\n"
+	      "S 02:00:00:00:00:0b 167772171 1799999001 \n"
+	      "S 02:00:00:00:00:0c 167772172 1799999002 two  spaces\r\n", f);
+	fclose(f);
+	seen_clear();
+	CHECK(store_load(t, path, day) >= 0);
+	CHECK(seen_count() == 3 && seen_names() == 1);
+	CHECK(name_of(MAC(0xa)) == NULL && name_of(MAC(0xb)) == NULL);
+	CHECK(!strcmp(name_of(MAC(0xc)), "two  spaces"));
+
+	/* an address-keyed line loaded before or after the MAC line of the same
+	 * address folds either way */
+	f = fopen(path, "w");
+	fputs("connstats-state 1 20251231\n"
+	      "S 10.0.0.50 167772210 1799999500 ip-name\n"
+	      "S 02:00:00:00:00:32 167772210 1799999400 mac-name\n"
+	      "S 02:00:00:00:00:33 167772211 1799999400\n"
+	      "S 10.0.0.51 167772211 1799999300\n", f);
+	fclose(f);
+	seen_clear();
+	CHECK(store_load(t, path, day) >= 0);
+	CHECK(seen_count() == 2);
+	CHECK(last_of(MAC(0x32)) == 1799999500 && !strcmp(name_of(MAC(0x32)), "ip-name"));
+	CHECK(last_of(MAC(0x33)) == 1799999400);
+
+	seen_clear();
+	store_free(t);
 }
 
 static void test_roundtrip(const char *dir)
@@ -265,6 +499,10 @@ int main(void)
 	test_cap_and_eviction();
 	test_expire_and_router();
 	test_roundtrip(dir);
+	test_names();
+	test_name_eviction();
+	test_ip_fold();
+	test_name_roundtrip(dir);
 
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
 	if (system(cmd))

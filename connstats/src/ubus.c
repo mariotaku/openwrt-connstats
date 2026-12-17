@@ -220,7 +220,7 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 }
 
 static void
-seen_row(uint64_t id, uint32_t ip, time_t last, void *arg)
+seen_row(uint64_t id, uint32_t ip, time_t last, const char *name, void *arg)
 {
 	time_t now = *(time_t *)arg;
 	char s[32];
@@ -237,6 +237,10 @@ seen_row(uint64_t id, uint32_t ip, time_t last, void *arg)
 
 	blobmsg_add_u64(&b, "last_seen", last);
 	blobmsg_add_u64(&b, "age", now > last ? now - last : 0);
+
+	if (name)
+		blobmsg_add_string(&b, "name", name);
+
 	blobmsg_close_table(&b, t);
 }
 

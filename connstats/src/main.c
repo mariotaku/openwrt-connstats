@@ -229,7 +229,7 @@ on_flow(const struct ct_flow *f)
 	/* unselected devices are dropped here and never stored */
 	/* presence of every LAN device, selected or not: a timestamp only */
 	wall = time(NULL);
-	seen_touch(id, f->src, wall);
+	seen_touch_name(id, f->src, wall, ident_name(id, f->src));
 
 	if (!cs_selected(id))
 		return;
@@ -715,7 +715,7 @@ seen_from_neigh(void)
 			continue;
 
 		id = ident_resolve(ip, &via);
-		seen_touch(id, ip, wall - (time_t)l.v[i].age);
+		seen_touch_name(id, ip, wall - (time_t)l.v[i].age, ident_name(id, ip));
 	}
 
 	free(l.v);
