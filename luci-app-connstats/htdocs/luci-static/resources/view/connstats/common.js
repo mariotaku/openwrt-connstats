@@ -8,6 +8,7 @@ var callStatus = rpc.declare({ object: 'connstats', method: 'status', expect: { 
 var callDevices = rpc.declare({ object: 'connstats', method: 'devices', params: [ 'days' ], expect: { devices: [] } });
 var callTop = rpc.declare({ object: 'connstats', method: 'top', params: [ 'mac', 'by', 'limit', 'days' ], expect: { '': {} } });
 var callPorts = rpc.declare({ object: 'connstats', method: 'ports', params: [ 'mac', 'days' ], expect: { ports: [] } });
+var callSeen = rpc.declare({ object: 'connstats', method: 'seen', expect: { devices: [] } });
 var callLeases = rpc.declare({ object: 'luci-rpc', method: 'getDHCPLeases', expect: { dhcp_leases: [] } });
 var callReset = rpc.declare({ object: 'connstats', method: 'reset', params: [ 'mac' ] });
 
@@ -16,6 +17,7 @@ return baseclass.extend({
 	devices: function(days) { return callDevices(days || 1); },
 	top: function(mac, by, limit, days) { return callTop(mac, by, limit, days || 1); },
 	ports: function(mac, days) { return callPorts(mac, days || 1); },
+	seen: function() { return callSeen(); },
 	leases: function() { return callLeases().catch(function() { return []; }); },
 	reset: function(mac) { return mac ? callReset(mac) : callReset(); },
 
@@ -28,6 +30,33 @@ return baseclass.extend({
 			return '-';
 
 		return new Date(ts * 1000).toLocaleString();
+	},
+
+	/* "Last seen" of a device: age is the seconds since it was last on the LAN
+	 * (as the daemon computed it), ts its unix time. Returns [ sort key, node ];
+	 * a device never seen sorts last. now / 5 min ago / 3 h ago / 2 days ago,
+	 * then a date; the tooltip has the full date and time */
+	lastSeen: function(ts, age) {
+		var text, title = '';
+
+		if (!ts) {
+			return [ String(1e12), E('span', { 'style': 'opacity:.6' }, _('never')) ];
+		}
+
+		if (age < 60)
+			text = _('now');
+		else if (age < 3600)
+			text = _('%d min ago').format(Math.floor(age / 60));
+		else if (age < 86400)
+			text = _('%d h ago').format(Math.floor(age / 3600));
+		else if (age < 7 * 86400)
+			text = (age < 2 * 86400) ? _('1 day ago') : _('%d days ago').format(Math.floor(age / 86400));
+		else
+			text = new Date(ts * 1000).toLocaleDateString();
+
+		title = new Date(ts * 1000).toLocaleString();
+
+		return [ String(age), E('span', { 'title': title }, text) ];
 	},
 
 	/* ctx = { routerIPs: { ip: true }, leases: [ DHCP lease ], hints: network host hints }.

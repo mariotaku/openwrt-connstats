@@ -3,7 +3,7 @@
 		"description": "Grant access to connstats statistics and configuration",
 		"read": {
 			"ubus": {
-				"connstats": [ "status", "devices", "top", "ports" ],
+				"connstats": [ "status", "devices", "top", "ports", "seen" ],
 				"luci-rpc": [ "getDHCPLeases" ]
 			},
 			"uci": [ "connstats", "dhcp" ]

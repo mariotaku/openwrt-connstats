@@ -11,6 +11,7 @@
 
 #include "connstats.h"
 #include "store.h"
+#include "seen.h"
 
 struct table store_today;
 unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
@@ -995,6 +996,38 @@ dump_table(const struct table *t, const char *day, emit_fn emit, void *ctx)
 	return 0;
 }
 
+/* The presence map rides along in the state file: one "S" line per entry
+ * after the device lines. The header stays "connstats-state 1": readers that
+ * do not know the S lines skip them, and a file without them loads with an
+ * empty map. Day files do not carry it. */
+struct seen_out {
+	emit_fn emit;
+	void *ctx;
+	int err;
+};
+
+static void
+seen_emit(uint64_t id, uint32_t ip, time_t last, void *arg)
+{
+	struct seen_out *o = arg;
+	char line[96];
+
+	if (o->err)
+		return;
+
+	seen_format(line, sizeof(line), id, ip, last);
+	o->err = o->emit(o->ctx, line);
+}
+
+static int
+dump_seen(emit_fn emit, void *ctx)
+{
+	struct seen_out o = { emit, ctx, 0 };
+
+	seen_foreach(seen_emit, &o);
+	return o.err;
+}
+
 static const char *
 dash(const char *s)
 {
@@ -1107,6 +1140,10 @@ parse_line(struct table *t, struct pstate *ps, const char *line)
 				add_ip(e, ntohl(addr.s_addr));
 		}
 	}
+	else if (line[0] == 'S') {
+		/* presence map entry (state file only): not tied to a device row */
+		seen_parse_line(line);
+	}
 	else if (line[0] == 'P' && ps->d) {
 		struct portstat *p;
 
@@ -1194,6 +1231,8 @@ store_save(const struct table *t, const char *path, const char *day)
 		return -errno;
 
 	err = dump_table(t, day, emit_file, f);
+	if (!err)
+		err = dump_seen(emit_file, f);
 
 	if (fflush(f) || ferror(f))
 		err = -EIO;

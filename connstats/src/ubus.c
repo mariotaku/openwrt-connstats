@@ -15,6 +15,7 @@
 #include "ident.h"
 #include "history.h"
 #include "flowset.h"
+#include "seen.h"
 
 extern struct ubus_context *cs_ubus_ctx;
 
@@ -94,7 +95,8 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u32(&b, "destinations", store_ndest_total(store_main()));
 	blobmsg_add_u32(&b, "dns_entries", dnsmap_count_client());
 	blobmsg_add_u32(&b, "dns_global_entries", dnsmap_count_global());
-	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem());
+	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem() + seen_mem());
+	blobmsg_add_u32(&b, "seen_devices", seen_count());
 	blobmsg_add_u64(&b, "conntrack_events", cs_stat_ct_events);
 	blobmsg_add_u64(&b, "conntrack_dumps", cs_stat_ct_dumps);
 	blobmsg_add_u64(&b, "flows", cs_stat_flows);
@@ -149,6 +151,7 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	struct table tmp, *tab;
 	char s[32];
 	void *a, *t;
+	time_t present;
 	int i;
 
 	blobmsg_parse(days_policy, __DAYS_MAX, tb, blob_data(msg), blob_len(msg));
@@ -203,12 +206,52 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 		blobmsg_add_u32(&b, "destinations", d->ndest);
 		blobmsg_add_u64(&b, "first_seen", d->first);
 		blobmsg_add_u64(&b, "last_seen", d->last);
+		/* last time the device was on the LAN (seen map), when known */
+		if (seen_get(d->id, &present, NULL))
+			blobmsg_add_u64(&b, "last_present", present);
 		add_reasons(&b, d);
 		blobmsg_close_table(&b, t);
 	}
 
 	blobmsg_close_array(&b, a);
 	put_table(tab, &tmp);
+
+	return ubus_send_reply(ctx, req, b.head);
+}
+
+static void
+seen_row(uint64_t id, uint32_t ip, time_t last, void *arg)
+{
+	time_t now = *(time_t *)arg;
+	char s[32];
+	void *t = blobmsg_open_table(&b, NULL);
+
+	store_id_str(id, s, sizeof(s));
+	blobmsg_add_string(&b, "mac", s);
+
+	if (id & ID_IPFLAG)
+		blobmsg_add_u8(&b, "no_mac", 1);
+
+	if (ip)
+		add_ip(&b, "ip", ip);
+
+	blobmsg_add_u64(&b, "last_seen", last);
+	blobmsg_add_u64(&b, "age", now > last ? now - last : 0);
+	blobmsg_close_table(&b, t);
+}
+
+static int
+cs_seen(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
+        struct ubus_request_data *req, const char *method UNUSED,
+        struct blob_attr *msg UNUSED)
+{
+	time_t now = time(NULL);
+	void *a;
+
+	blob_buf_init(&b, 0);
+	a = blobmsg_open_array(&b, "devices");
+	seen_foreach(seen_row, &now);
+	blobmsg_close_array(&b, a);
 
 	return ubus_send_reply(ctx, req, b.head);
 }
@@ -446,6 +489,7 @@ cs_reset(struct ubus_context *ctx UNUSED, struct ubus_object *obj UNUSED,
 
 static const struct ubus_method cs_methods[] = {
 	UBUS_METHOD_NOARG("status", cs_status),
+	UBUS_METHOD_NOARG("seen", cs_seen),
 	UBUS_METHOD("devices", cs_devices, days_policy),
 	UBUS_METHOD("top", cs_top, top_policy),
 	UBUS_METHOD("ports", cs_ports, ports_policy),

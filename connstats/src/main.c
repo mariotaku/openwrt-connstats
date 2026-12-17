@@ -32,6 +32,8 @@
 #include "nflog.h"
 #include "dnsmap.h"
 #include "store.h"
+#include "seen.h"
+#include "neigh.h"
 #include "history.h"
 
 struct cs_config cfg;
@@ -225,10 +227,13 @@ on_flow(const struct ct_flow *f)
 	id = ident_resolve(f->src, &via);
 
 	/* unselected devices are dropped here and never stored */
+	/* presence of every LAN device, selected or not: a timestamp only */
+	wall = time(NULL);
+	seen_touch(id, f->src, wall);
+
 	if (!cs_selected(id))
 		return;
 
-	wall = time(NULL);
 	d = store_get(store_main(), id, f->src, wall, &created);
 	if (!d)
 		return;
@@ -653,6 +658,69 @@ fold_ghosts(void)
 		cs_log_info("folded %d address-keyed device row(s) into their MAC identity", n);
 }
 
+/* ---- presence (seen map) ------------------------------------------- */
+
+struct nb {
+	uint32_t ip;
+	unsigned int age;
+};
+
+struct nb_list {
+	struct nb *v;
+	size_t n, cap;
+};
+
+static void
+nb_add(uint32_t ip, const uint8_t mac[6] UNUSED, unsigned int age, void *arg)
+{
+	struct nb_list *l = arg;
+
+	if (l->n < l->cap) {
+		l->v[l->n].ip = ip;
+		l->v[l->n].age = age;
+		l->n++;
+	}
+}
+
+static bool
+drop_router(uint32_t ip)
+{
+	return is_router(ip);
+}
+
+/* Every neighbour that is there (not failed or incomplete) was last seen
+ * `age` seconds ago, by the kernel's own account. The addresses are copied
+ * out first: resolving one may re-dump the neighbour table. */
+static void
+seen_from_neigh(void)
+{
+	struct nb_list l = { .cap = neigh_count() };
+	time_t wall = time(NULL);
+	size_t i;
+
+	if (!l.cap)
+		return;
+
+	l.v = calloc(l.cap, sizeof(*l.v));
+	if (!l.v)
+		return;
+
+	neigh_foreach_live(nb_add, &l);
+
+	for (i = 0; i < l.n; i++) {
+		uint32_t ip = l.v[i].ip;
+		uint64_t id, via;
+
+		if (!cs_is_lan(ip) || is_router(ip))
+			continue;
+
+		id = ident_resolve(ip, &via);
+		seen_touch(id, ip, wall - (time_t)l.v[i].age);
+	}
+
+	free(l.v);
+}
+
 static void
 refresh_cb(struct uloop_timeout *t)
 {
@@ -667,6 +735,8 @@ refresh_cb(struct uloop_timeout *t)
 		cs_stat_ct_dumps++;
 
 	ident_poll();
+	seen_from_neigh();
+	seen_expire(time(NULL), drop_router);
 	hosts_poll();
 	fold_ghosts();
 	leases_apply();
@@ -871,6 +941,8 @@ main(int argc, char **argv)
 		/* the data belongs to an earlier day: it becomes history */
 		if (saved[0] && strcmp(saved, cur_day))
 			close_day(saved);
+
+		seen_expire(time(NULL), drop_router);
 
 		/* a ghost row saved earlier may resolve by now */
 		fold_ghosts();

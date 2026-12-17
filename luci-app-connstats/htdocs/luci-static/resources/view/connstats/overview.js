@@ -7,6 +7,9 @@
 'require network';
 'require view.connstats.common as cs';
 
+/* untracked devices not seen for longer than this are hidden until asked for */
+var SEEN_WINDOW = 7 * 86400;
+
 function listedMacs() {
 	return L.toArray(uci.get('connstats', 'main', 'mac')).map(function(m) {
 		return String(m).toLowerCase();
@@ -43,6 +46,7 @@ function isTracked(mac) {
 
 return view.extend({
 	days: 1,
+	showAll: false,
 
 	load: function() {
 		return Promise.all([
@@ -52,7 +56,8 @@ return view.extend({
 			network.getHostHints().catch(function() { return null; }),
 			cs.leases(),
 			this.routerIPs(),
-			uci.load('dhcp').catch(function() { return null; })
+			uci.load('dhcp').catch(function() { return null; }),
+			cs.seen().catch(function() { return []; })
 		]);
 	},
 
@@ -89,9 +94,13 @@ return view.extend({
 		}).catch(function() { return []; });
 	},
 
-	/* { tracked: [ items ], untracked: [ items ] }, most bytes first in each */
-	buildItems: function(devices, ctx) {
-		var seen = {};
+	/* { tracked: [ items ], untracked: [ items ] }: the tracked ones most bytes
+	 * first, the untracked ones most recently seen first. Each item has
+	 * seen (unix time, 0 if never) and age (seconds) */
+	buildItems: function(devices, ctx, seenList) {
+		var seen = {}, presence = {};
+
+		(seenList || []).forEach(function(e) { presence[String(e.mac).toLowerCase()] = e; });
 
 		(devices || []).forEach(function(d) { seen[d.mac] = true; });
 
@@ -124,6 +133,23 @@ return view.extend({
 			});
 		});
 
+		/* devices the daemon has seen on the LAN (any address-keyed ones too) that
+		 * are not tracked and have no row; the router's own addresses never get here */
+		(seenList || []).forEach(function(e) {
+			var m = String(e.mac).toLowerCase(), noMac = !!e.no_mac;
+
+			if (known[m] || (!noMac && isTracked(m)) || (e.ip && ctx.routers[e.ip]))
+				return;
+
+			known[m] = true;
+			extra.push({
+				mac: m, ip: cs.clean(e.ip), hostname: noMac ? '' : cs.aliasOf(m),
+				no_mac: noMac,
+				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
+				dns_bypass: false, dns_bypass_reason: '', nodata: true, blank: true
+			});
+		});
+
 		/* static DHCP hosts with no lease, no row and not tracked */
 		staticHosts().forEach(function(h) {
 			if (known[h.mac] || isTracked(h.mac) || (h.ip && ctx.routers[h.ip]))
@@ -140,7 +166,11 @@ return view.extend({
 		var items = (devices || []).concat(extra).map(function(d) {
 			var id = cs.identity(d, ctx);
 
-			return { d: d, id: id, tracked: !id.noMac && isTracked(d.mac) };
+			var p = presence[String(d.mac).toLowerCase()],
+			    ts = p ? p.last_seen : (d.last_present || 0),
+			    age = p ? p.age : (ts ? Math.max(0, Math.floor(Date.now() / 1000) - ts) : 0);
+
+			return { d: d, id: id, tracked: !id.noMac && isTracked(d.mac), seen: ts, age: age };
 		}), rv = { tracked: [], untracked: [] };
 
 		items.sort(function(a, b) {
@@ -150,10 +180,15 @@ return view.extend({
 		});
 		items.forEach(function(it) { (it.tracked ? rv.tracked : rv.untracked).push(it); });
 
+		/* untracked: newest first, the never seen last (stable, so ties keep the order above) */
+		rv.untracked.sort(function(a, b) {
+			return (b.seen || 0) - (a.seen || 0);
+		});
+
 		return rv;
 	},
 
-	buildRows: function(items) {
+	buildRows: function(items, untracked) {
 		var self = this;
 
 		return items.map(function(it) {
@@ -174,39 +209,48 @@ return view.extend({
 				});
 			}
 
+			var devCell = [ id.title.toLowerCase(), E('div', {}, [
+				title,
+				cs.renameButton(id, function() { return self.refresh(); }),
+				cs.dnsBadge(d),
+				cs.identityLine(id)
+			]) ], seenCell = cs.lastSeen(it.seen, it.age),
+			    trackCell = [ it.tracked ? '1' : '0', cb ];
+
+			if (untracked)
+				return [ devCell, seenCell, trackCell ];
+
 			return [
-				[ id.title.toLowerCase(), E('div', {}, [
-					title,
-					cs.renameButton(id, function() { return self.refresh(); }),
-					cs.dnsBadge(d),
-					cs.identityLine(id)
-				]) ],
+				devCell,
 				[ String(d.conns || 0), d.blank ? '\u2014' : '%d'.format(d.conns || 0) ],
 				[ String(d.bytes || 0), d.blank ? '\u2014' : '%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in)) ],
 				[ String(d.destinations || 0), d.blank ? '\u2014' : '%d'.format(d.destinations || 0) ],
-				[ it.tracked ? '1' : '0', cb ]
+				seenCell,
+				trackCell
 			];
 		});
 	},
 
-	renderTable: function(items, id, empty) {
+	renderTable: function(items, id, empty, untracked) {
+		var heads = untracked ?
+			[ _('Device'), _('Last seen'), _('Tracked') ] :
+			[ _('Device'), _('Connections'), _('Bytes (out / in)'), _('Destinations'), _('Last seen'), _('Tracked') ];
+
 		var table = E('table', { 'class': 'table', 'id': id }, [
-			E('tr', { 'class': 'tr table-titles' }, [
-				E('th', { 'class': 'th' }, _('Device')),
-				E('th', { 'class': 'th' }, _('Connections')),
-				E('th', { 'class': 'th' }, _('Bytes (out / in)')),
-				E('th', { 'class': 'th' }, _('Destinations')),
-				E('th', { 'class': 'th' }, _('Tracked'))
-			])
+			E('tr', { 'class': 'tr table-titles' }, heads.map(function(h) {
+				return E('th', { 'class': 'th' }, h);
+			}))
 		]);
 
-		cbi_update_table(table, this.buildRows(items), empty);
+		cbi_update_table(table, this.buildRows(items, untracked), empty);
 
 		return table;
 	},
 
-	fill: function(box, devices, status) {
-		var head;
+	fill: function(box, devices, status, seenList) {
+		var head, self = this;
+
+		this.last = [ devices, status, seenList ];
 
 		if (!status) {
 			dom.content(box, E('div', { 'class': 'alert-message warning' },
@@ -218,12 +262,31 @@ return view.extend({
 			.format(status.mode == 'include' ? _('include only listed devices') : _('exclude listed devices'),
 			        status.devices, status.destinations, cs.bytes(status.memory_estimate)));
 
-		var sets = this.buildItems(devices, cs.context(this.leases, this.routers, this.hints)),
+		var sets = this.buildItems(devices, cs.context(this.leases, this.routers, this.hints), seenList),
 		    nodes = [ head, this.renderTable(sets.tracked, 'cs-devices', E('em', _('No data collected yet.'))) ];
 
-		if (sets.untracked.length)
+		if (sets.untracked.length) {
+			/* seen within the window; the rest only on request */
+			var recent = sets.untracked.filter(function(it) { return it.seen && it.age <= SEEN_WINDOW; }),
+			    hidden = sets.untracked.length - recent.length,
+			    shown = self.showAll ? sets.untracked : recent;
+
 			nodes.push(E('h3', _('Untracked devices')),
-			           this.renderTable(sets.untracked, 'cs-untracked'));
+			           this.renderTable(shown, 'cs-untracked', E('em', _('No untracked device seen in the last 7 days.')), true));
+
+			if (hidden > 0 || self.showAll) {
+				nodes.push(E('p', {}, E('a', {
+					'href': '#',
+					'id': 'cs-showall',
+					'click': function(ev) {
+						ev.preventDefault();
+						self.showAll = !self.showAll;
+						self.fill(box, self.last[0], self.last[1], self.last[2]);
+					}
+				}, self.showAll ? _('Show only devices seen in the last 7 days') :
+				                  _('Show all (%d hidden)').format(hidden))));
+			}
+		}
 
 		dom.content(box, nodes);
 	},
@@ -234,14 +297,15 @@ return view.extend({
 		return Promise.all([
 			cs.devices(self.days).catch(function() { return null; }),
 			cs.status().catch(function() { return null; }),
-			cs.leases()
+			cs.leases(),
+			cs.seen().catch(function() { return []; })
 		]).then(function(res) {
 			var box = document.getElementById('cs-box');
 
 			self.leases = res[2];
 
 			if (box)
-				self.fill(box, res[0], res[1]);
+				self.fill(box, res[0], res[1], res[3]);
 		});
 	},
 
@@ -252,7 +316,7 @@ return view.extend({
 		this.hints = data[3];
 		this.leases = data[4];
 		this.routers = data[5];
-		this.fill(box, data[1], data[2]);
+		this.fill(box, data[1], data[2], data[7]);
 
 		poll.add(function() { return self.refresh(); }, 10);
 

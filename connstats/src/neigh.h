@@ -15,4 +15,10 @@ unsigned int neigh_generation(void);
 size_t neigh_count(void);
 void neigh_foreach(void (*cb)(uint32_t ip, const uint8_t mac[6], void *arg), void *arg);
 
+/* Neighbours in a state that shows the device is there (REACHABLE, STALE,
+ * DELAY, PROBE; not FAILED, INCOMPLETE, NOARP), with the age in seconds of
+ * their last confirmation or update. Only entries whose cache info the kernel
+ * sent are listed. */
+void neigh_foreach_live(void (*cb)(uint32_t ip, const uint8_t mac[6], unsigned int age, void *arg), void *arg);
+
 #endif

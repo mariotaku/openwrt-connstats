@@ -106,7 +106,22 @@ A device first seen when its address had no lease and no ARP entry is keyed by t
 
 Limits: a device that appeared under a MAC key and later shares that MAC with a second address (a client joins behind the same extender, no leases) switches to the address key from then on; what was counted before stays under the MAC. State saved by 0.1.0-r1 may hold one device that merged everything behind such an extender; it cannot be split, so clear it once with `ubus call connstats reset '{"mac":"<extender MAC>"}'`.
 
-Unselected devices are dropped right after identity resolution and nothing about them is stored. With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. A config change (procd reload trigger, SIGHUP) purges devices that became unselected.
+Unselected devices are dropped right after identity resolution and nothing about them is stored except their presence timestamp (see "Presence: when was a device last seen"). With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. A config change (procd reload trigger, SIGHUP) purges devices that became unselected.
+
+### Presence: when was a device last seen
+
+The daemon keeps one small map, `seen`, from device identity (the id `ident_resolve` gives: the lease or unique-ARP MAC, else the address key `no_mac`) to the unix time the device was last seen on the LAN and the address it had then. It covers every LAN device, tracked or not, and exists so that a UI can tell a device that left months ago from one that is online now.
+
+Privacy: for a device that is not selected, this timestamp and its last address are everything that is stored; no traffic, destination or byte count of it is ever kept. The router's own addresses are never entered, and entries for them are dropped.
+
+Sources:
+
+- The kernel neighbour table, dumped once per `refresh_interval` (the dump the identity resolution already does). The time comes from the entry's own `NDA_CACHEINFO` (`struct nda_cacheinfo`: `ndm_confirmed`, `ndm_used`, `ndm_updated` are ages in `USER_HZ` ticks, the kernel subtracts the entry's jiffies from now): the device was seen `now - min(ndm_confirmed, ndm_updated)` ago, the more recent of the two (an entry created by an incoming ARP request is STALE with only `updated` fresh; `ndm_used` is the router's own use of the entry and is ignored). Only REACHABLE, STALE, DELAY and PROBE entries count; FAILED, INCOMPLETE, NOARP and PERMANENT do not, nor do addresses outside the LAN subnets. Each address goes through `ident_resolve`, so devices behind a MAC-rewriting extender are filed under their own lease MAC.
+- Every flow event that carries traffic, before the selection decision: the source device is seen now (a hash update).
+
+The newer time wins. A device with a MAC identity absorbs the entry its address had while the device was address-keyed. The map holds at most 1024 entries (16 bytes each in an open addressing table of 2048 slots, 32 KB, allocated on first use and counted in `memory_estimate`); when it is full the entry seen longest ago makes room for a newer one. Entries not seen for 30 days are dropped at every `refresh_interval`.
+
+It is saved in the state file with the devices (`S <id> <ip> <last_seen>` lines after the device lines, same header and version as before: an older reader skips those lines, and a state file without them loads with an empty map) and restored at start. The daily history files do not contain it. A full `reset` (no `mac`) clears the traffic statistics but not this map; midnight does not either.
 
 ### Relabelling of bare-IP destinations
 
@@ -121,7 +136,13 @@ Rows labelled by an IP address still appear: for devices that never use plain DN
 
 ### Persistence
 
-State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port. A device line ends with its `via_mac` (`-` if none).
+State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port, and one per presence entry. A device line ends with its `via_mac` (`-` if none).
+
+### ubus interface
+
+The `connstats` object has the methods `status`, `devices`, `top`, `ports`, `reset` and `seen`.
+
+`seen` takes no arguments and returns `{ "devices": [ { "mac", "ip", "last_seen", "age" } ] }` for every entry of the presence map: `mac` is the identity MAC, or the address with `no_mac: true` for an address-keyed device, `last_seen` is unix time and `age` the seconds since, at the time of the call. The `devices` method adds `last_present` (unix time, from the same map) to each row that has an entry; its `last_seen` keeps meaning the last time traffic was counted. `status` reports `seen_devices`.
 
 ### Daily history
 

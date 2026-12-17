@@ -1,6 +1,7 @@
 # host test binaries and objects
 connstats/src/test_dnsparse
 connstats/src/test_store
+connstats/src/test_seen
 *.o
 connstats/src/test_ident
 connstats/src/test_doh

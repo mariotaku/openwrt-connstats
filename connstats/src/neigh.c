@@ -25,6 +25,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 
 #include <netlink/msg.h>
@@ -42,6 +43,8 @@ struct slot {
 	uint32_t ip;
 	uint8_t mac[6];
 	bool used;
+	bool live;		/* REACHABLE, STALE, DELAY or PROBE, with cache info */
+	uint32_t age;		/* clock ticks since the entry was last confirmed or updated */
 };
 
 static struct slot cache[NEIGH_SLOTS];
@@ -102,7 +105,7 @@ out:
 }
 
 static void
-cache_put(uint32_t ip, const uint8_t *mac)
+cache_put(uint32_t ip, const uint8_t *mac, bool live, uint32_t age)
 {
 	uint32_t i = (ip * 2654435761u) & (NEIGH_SLOTS - 1);
 	int probes;
@@ -118,6 +121,8 @@ cache_put(uint32_t ip, const uint8_t *mac)
 		}
 
 		memcpy(cache[i].mac, mac, 6);
+		cache[i].live = live;
+		cache[i].age = age;
 		return;
 	}
 }
@@ -129,7 +134,8 @@ neigh_parse(struct nl_msg *msg, void *arg UNUSED)
 	struct ndmsg *nd = NLMSG_DATA(hdr);
 	struct nlattr *tb[NDA_MAX+1];
 	static const uint8_t empty[6];
-	uint32_t ip;
+	uint32_t ip, age = 0;
+	bool live = false;
 
 	if (hdr->nlmsg_type != RTM_NEWNEIGH || nd->ndm_family != AF_INET)
 		return NL_SKIP;
@@ -153,7 +159,22 @@ neigh_parse(struct nl_msg *msg, void *arg UNUSED)
 		return NL_SKIP;
 
 	memcpy(&ip, nla_data(tb[NDA_DST]), 4);
-	cache_put(ntohl(ip), nla_data(tb[NDA_LLADDR]));
+
+	/* NDA_CACHEINFO holds ages (struct nda_cacheinfo, in USER_HZ ticks, the
+	 * kernel subtracts the entry's jiffies from now): the device was heard
+	 * from, or the entry was refreshed, that long ago. The more recent of
+	 * confirmed and updated counts; an entry created by an incoming ARP
+	 * request is STALE with only `updated` fresh. `used` is the router's
+	 * own use of the entry and says nothing about the device. */
+	if (tb[NDA_CACHEINFO] && nla_len(tb[NDA_CACHEINFO]) >= (int)sizeof(struct nda_cacheinfo) &&
+	    (nd->ndm_state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE))) {
+		const struct nda_cacheinfo *ci = nla_data(tb[NDA_CACHEINFO]);
+
+		live = true;
+		age = ci->ndm_confirmed < ci->ndm_updated ? ci->ndm_confirmed : ci->ndm_updated;
+	}
+
+	cache_put(ntohl(ip), nla_data(tb[NDA_LLADDR]), live, age);
 
 	return NL_SKIP;
 }
@@ -218,4 +239,18 @@ neigh_foreach(void (*cb)(uint32_t ip, const uint8_t mac[6], void *arg), void *ar
 	for (i = 0; i < NEIGH_SLOTS; i++)
 		if (cache[i].used)
 			cb(cache[i].ip, cache[i].mac, arg);
+}
+
+void
+neigh_foreach_live(void (*cb)(uint32_t ip, const uint8_t mac[6], unsigned int age, void *arg), void *arg)
+{
+	static long hz;
+	size_t i;
+
+	if (!hz && (hz = sysconf(_SC_CLK_TCK)) <= 0)
+		hz = 100;
+
+	for (i = 0; i < NEIGH_SLOTS; i++)
+		if (cache[i].used && cache[i].live)
+			cb(cache[i].ip, cache[i].mac, cache[i].age / hz, arg);
 }
