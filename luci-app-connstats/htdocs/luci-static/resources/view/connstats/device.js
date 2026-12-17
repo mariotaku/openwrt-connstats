@@ -6,8 +6,11 @@
 'require network';
 'require view.connstats.common as cs';
 
+/* One table of all destinations, sorted by LuCI's own table sorting (click a
+ * heading); every cell carries its raw value, and the first sort is by total
+ * bytes, descending, the order the daemon already returns them in */
 function destTable(rows, empty) {
-	var table = E('table', { 'class': 'table' }, [
+	var table = E('table', { 'class': 'table', 'id': 'cs-dests' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
 			E('th', { 'class': 'th' }, _('Destination')),
 			E('th', { 'class': 'th' }, _('Proto/Port')),
@@ -22,13 +25,13 @@ function destTable(rows, empty) {
 
 	cbi_update_table(table, (rows || []).map(function(e) {
 		return [
-			e.label,
-			'%s/%d'.format(e.proto, e.port),
-			'%d'.format(e.conns),
-			cs.bytes(e.bytes_out),
-			cs.bytes(e.bytes_in),
-			cs.time(e.first_seen),
-			cs.time(e.last_seen),
+			[ String(e.label).toLowerCase(), e.label ],
+			[ '%s/%05d'.format(e.proto, e.port), '%s/%d'.format(e.proto, e.port) ],
+			[ String(e.conns || 0), '%d'.format(e.conns || 0) ],
+			[ String(e.bytes_out || 0), cs.bytes(e.bytes_out) ],
+			[ String(e.bytes_in || 0), cs.bytes(e.bytes_in) ],
+			[ String(e.first_seen || 0), cs.time(e.first_seen) ],
+			[ String(e.last_seen || 0), cs.time(e.last_seen) ],
 			(e.ips || []).join(', ')
 		];
 	}), E('em', empty));
@@ -82,11 +85,18 @@ return view.extend({
 		if (!this.mac)
 			return Promise.all([ cs.devices(this.days).catch(function() { return []; }) ]);
 
+		var mac = this.mac, days = this.days;
+
+		/* every destination of the device: the per-device cap is the most
+		 * the daemon can hold, today or merged over several days */
+		var topp = cs.status().catch(function() { return {}; }).then(function(st) {
+			return cs.top(mac, 'bytes', st.max_dest_per_device || 512, days);
+		}).catch(function() { return null; });
+
 		return Promise.all([
-			cs.devices(this.days).catch(function() { return []; }),
-			cs.top(this.mac, 'bytes', 25, this.days).catch(function() { return null; }),
-			cs.top(this.mac, 'conns', 25, this.days).catch(function() { return null; }),
-			cs.ports(this.mac, this.days).catch(function() { return []; }),
+			cs.devices(days).catch(function() { return []; }),
+			topp,
+			cs.ports(mac, days).catch(function() { return []; }),
 			ctxp
 		]);
 	},
@@ -109,10 +119,15 @@ return view.extend({
 				_('No statistics are stored for %s.').format(mac));
 		}
 
-		var id = cs.identity(dev, data[4]);
+		var id = cs.identity(dev, data[3]);
+
+		/* title and identity line as in the device list: the line must not sit
+		 * in a <p>, the theme dims "p small" on top of the line's own opacity */
+		nodes.push(E('div', { 'style': 'margin-bottom:9px' }, [
+			E('strong', {}, id.title), cs.identityLine(id)
+		]));
 
 		nodes.push(E('p', {}, [
-			E('strong', {}, id.title), cs.identityLine(id),
 			_('%d connections, %s out, %s in, %d destinations. First seen %s, last seen %s.')
 				.format(dev.conns, cs.bytes(dev.bytes_out), cs.bytes(dev.bytes_in),
 				        dev.destinations, cs.time(dev.first_seen), cs.time(dev.last_seen))
@@ -122,12 +137,10 @@ return view.extend({
 			nodes.push(E('div', { 'class': 'alert-message warning' },
 				_('This device bypasses the router DNS: %s').format(dev.dns_bypass_reason || '-')));
 
-		nodes.push(E('h3', _('Top destinations by traffic')));
+		nodes.push(E('h3', _('Destinations')));
 		nodes.push(destTable(data[1].destinations, _('No data collected yet.')));
-		nodes.push(E('h3', _('Top destinations by connections')));
-		nodes.push(destTable(data[2] ? data[2].destinations : [], _('No data collected yet.')));
 		nodes.push(E('h3', _('Ports')));
-		nodes.push(portTable(data[3]));
+		nodes.push(portTable(data[2]));
 
 		return E('div', {}, nodes);
 	},
