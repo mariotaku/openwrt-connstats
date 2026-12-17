@@ -6,7 +6,7 @@
 				"connstats": [ "status", "devices", "top", "ports" ],
 				"luci-rpc": [ "getDHCPLeases" ]
 			},
-			"uci": [ "connstats" ]
+			"uci": [ "connstats", "dhcp" ]
 		},
 		"write": {
 			"ubus": {

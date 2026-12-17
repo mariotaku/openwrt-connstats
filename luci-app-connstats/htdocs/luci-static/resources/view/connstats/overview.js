@@ -13,6 +13,28 @@ function listedMacs() {
 	});
 }
 
+/* static "config host" entries of /etc/config/dhcp: [ { mac, name, ip } ], one per MAC.
+ * They are devices that set their own address and so never show up as a lease */
+function staticHosts() {
+	var rv = [];
+
+	uci.sections('dhcp', 'host').forEach(function(s) {
+		var name = cs.clean(s.name), ip = cs.clean(L.toArray(s.ip)[0]);
+
+		if (!name)
+			return;
+
+		L.toArray(s.mac).join(' ').split(/[\s,]+/).forEach(function(m) {
+			m = m.toLowerCase();
+
+			if (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m))
+				rv.push({ mac: m, name: name, ip: ip });
+		});
+	});
+
+	return rv;
+}
+
 function isTracked(mac) {
 	var listed = listedMacs().indexOf(mac) >= 0;
 
@@ -29,7 +51,8 @@ return view.extend({
 			cs.status().catch(function() { return null; }),
 			network.getHostHints().catch(function() { return null; }),
 			cs.leases(),
-			this.routerIPs()
+			this.routerIPs(),
+			uci.load('dhcp').catch(function() { return null; })
 		]);
 	},
 
@@ -93,8 +116,22 @@ return view.extend({
 			if (known[m] || isTracked(m) || (l.ipaddr && ctx.routers[l.ipaddr]))
 				return;
 
+			known[m] = true;
 			extra.push({
 				mac: m, ip: cs.clean(l.ipaddr), hostname: cs.aliasOf(m),
+				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
+				dns_bypass: false, dns_bypass_reason: '', nodata: true, blank: true
+			});
+		});
+
+		/* static DHCP hosts with no lease, no row and not tracked */
+		staticHosts().forEach(function(h) {
+			if (known[h.mac] || isTracked(h.mac) || (h.ip && ctx.routers[h.ip]))
+				return;
+
+			known[h.mac] = true;
+			extra.push({
+				mac: h.mac, ip: h.ip, hostname: cs.aliasOf(h.mac) || h.name,
 				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
 				dns_bypass: false, dns_bypass_reason: '', nodata: true, blank: true
 			});
