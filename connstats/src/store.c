@@ -15,7 +15,7 @@
 
 struct table store_today;
 unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
-void (*store_bare_hook)(uint32_t rip);
+void (*store_bare_hook)(const struct cs_addr *rip);
 
 struct table *
 store_main(void)
@@ -503,14 +503,13 @@ relabel_dev(struct device *d, const char *from, const char *to)
 }
 
 int
-store_relabel_ip(uint32_t client, uint32_t rip4, const char *name)
+store_relabel_ip(uint64_t client, const struct cs_addr *ripp, const char *name)
 {
-	struct cs_addr rip;
+	struct cs_addr rip = *ripp;
 	struct bare **pp, *b;
 	char from[INET6_ADDRSTRLEN], to[LABEL_MAX];
 	int n = 0;
 
-	addr_from4(&rip, rip4);
 	pp = bare_bucket(&rip);
 
 	/* nothing indexed for this address: the common case */
@@ -531,13 +530,13 @@ store_relabel_ip(uint32_t client, uint32_t rip4, const char *name)
 			continue;
 		}
 
-		d = store_find(&store_today, b->devid);
-
-		/* the same address looked up by another client: not this row */
-		if (d && d->ip != client) {
+		/* the same address looked up by another device: not this row */
+		if (b->devid != client) {
 			pp = &b->next;
 			continue;
 		}
+
+		d = store_find(&store_today, b->devid);
 
 		if (d)
 			n += relabel_dev(d, from, to);
@@ -567,16 +566,14 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 			if (!label_addr(d->dest[j].label, &rip))
 				continue;
 
-			/* the DNS and SNI maps know IPv4 addresses only */
-			if (addr_is4(&rip))
-				name = lookup(d->ip, addr_v4(&rip), ctx);
+			name = lookup(d->id, &rip, ctx);
 			if (!name)
 				name = dev_name_for_ip(d, &rip);
 			if (!name) {
 				bare++;
 
-				if (store_bare_hook && t == &store_today && addr_is4(&rip))
-					store_bare_hook(addr_v4(&rip));
+				if (store_bare_hook && t == &store_today)
+					store_bare_hook(&rip);
 
 				continue;
 			}

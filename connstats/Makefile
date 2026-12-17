@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=connstats
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 
 PKG_LICENSE:=ISC BSD-2-Clause
 PKG_MAINTAINER:=connstats contributors

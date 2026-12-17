@@ -2,7 +2,8 @@
 /*
  * NFLOG readers, one socket per group: the DNS group gets the replies (udp
  * sport 53), the SNI group the first packets of client TLS streams (tcp port
- * 443 and 8883), see the nft drop-ins written by the init script. We speak
+ * 443 and 8883), both over IPv4 and IPv6, see the nft drop-ins written by the
+ * init script. We speak
  * raw nfnetlink instead of linking libnetfilter_log.
  */
 
@@ -19,11 +20,12 @@
 #include <libubox/uloop.h>
 
 #include "connstats.h"
-#include "dnsparse.h"
-#include "dnsmap.h"
-#include "label.h"
+#include "addr.h"
+#include "flow.h"
+#include "ident.h"
+#include "learn.h"
+#include "pkt.h"
 #include "sni.h"
-#include "store.h"
 #include "nflog.h"
 
 struct nfl {
@@ -38,72 +40,54 @@ static struct nfl dns_nfl = { .ufd = { .fd = -1 }, .packet = handle_packet };
 static struct nfl sni_nfl = { .ufd = { .fd = -1 }, .packet = handle_sni_packet };
 static uint8_t rxbuf[32768];
 
-static void
-handle_dns(uint32_t client, const uint8_t *dns, size_t len)
+/* The device a DNS reply went to: the identity its address resolves to, the
+ * same one its flows are counted under. Returns false for a reply that is not
+ * to a LAN client. *id is 0 for an IPv6 link-local client, whose identity
+ * cannot be told (the neighbour table keeps no link-local addresses): its
+ * names go to the global map only. */
+static bool
+dns_client(const struct cs_addr *dst, uint64_t *id)
 {
-	static struct dns_result res;
-	time_t now = cs_mono();
-	int i;
+	uint64_t via;
 
-	if (dns_parse_reply(dns, len, &res) <= 0)
-		return;
+	*id = 0;
 
-	for (i = 0; i < res.n; i++) {
-		const struct dns_addr *a = &res.a[i];
+	if (addr_is4(dst)) {
+		uint32_t v4 = addr_v4(dst);
 
-		if (a->family == 4) {
-			uint32_t v;
+		if (!cs_is_lan(v4))
+			return false;
 
-			memcpy(&v, a->addr, 4);
-			dnsmap_add4(client, ntohl(v), res.qname, now);
-
-			/* rows opened before this answer was seen carry the bare address */
-			store_relabel_ip(client, ntohl(v), res.qname);
-		}
-		else {
-			dnsmap_add6(client, a->addr, res.qname, now);
-		}
-		cs_stat_dns_answers++;
+		*id = ident_resolve(v4, &via);
+		return true;
 	}
+
+	*id = ident_resolve6(dst->b, &via);
+	if (*id)
+		return true;
+
+	/* fe80::/10: on the LAN if the reply left through it, which is all the
+	 * nft rules let through to here */
+	return dst->b[0] == 0xfe && (dst->b[1] & 0xc0) == 0x80;
 }
 
 static void
 handle_packet(const uint8_t *ip, size_t len)
 {
-	size_t ihl, ulen;
-	uint32_t dst;
+	struct cs_addr dst;
+	const uint8_t *dns;
+	size_t dlen;
+	uint64_t client;
 
-	/* IPv4 only: our clients reach the internet over IPv4 NAT */
-	if (len < 20 || (ip[0] >> 4) != 4)
+	/* a UDP reply from port 53 to a LAN client, IPv4 or IPv6 */
+	if (!pkt_dns_reply(ip, len, &dst, &dns, &dlen))
 		return;
 
-	ihl = (ip[0] & 0xf) * 4;
-	if (ihl < 20 || len < ihl + 8 || ip[9] != 17)
+	if (!dns_client(&dst, &client))
 		return;
-
-	/* fragments other than the first carry no UDP header */
-	if (((ip[6] & 0x1f) << 8 | ip[7]) != 0)
-		return;
-
-	if (((ip[ihl] << 8) | ip[ihl + 1]) != 53)
-		return;
-
-	memcpy(&dst, ip + 16, 4);
-	dst = ntohl(dst);
-
-	if (!cs_is_lan(dst))
-		return;
-
-	ulen = (ip[ihl + 4] << 8) | ip[ihl + 5];
-	if (ulen < 8)
-		return;
-
-	ulen -= 8;
-	if (ulen > len - ihl - 8)
-		ulen = len - ihl - 8;	/* snaplen cut the packet */
 
 	cs_stat_nflog_pkts++;
-	handle_dns(dst, ip + ihl + 8, ulen);
+	cs_stat_dns_answers += learn_dns(client, dns, dlen, cs_mono());
 }
 
 /* A TLS ClientHello of a LAN client going out: its server name labels the
@@ -115,31 +99,34 @@ handle_sni_packet(const uint8_t *ip, size_t len)
 {
 	static struct sni_hit hit;
 	time_t now = cs_mono();
-	const char *name;
-	uint32_t src, dst;
+	struct pkt_l4 p;
+	uint64_t client, via;
 
-	if (len < 20)
+	if (!pkt_parse(ip, len, false, &p))
 		return;
-
-	memcpy(&src, ip + 12, 4);
-	memcpy(&dst, ip + 16, 4);
-	src = ntohl(src);
-	dst = ntohl(dst);
 
 	/* the rule is for LAN to WAN; port forwards and the like are not ours */
-	if (!cs_is_lan(src) || cs_is_lan(dst))
+	if (addr_is4(&p.src)) {
+		if (!addr_is4(&p.dst) || !cs_is_lan(addr_v4(&p.src)) || cs_is_lan(addr_v4(&p.dst)))
+			return;
+	}
+	else if (!flow_remote6(p.dst.b)) {
 		return;
+	}
 
 	cs_stat_sni_pkts++;
 
 	if (!sni_packet(ip, len, now, &hit))
 		return;
 
-	dnsmap_add_sni4(hit.client, hit.server, hit.name, now);
+	if (addr_is4(&hit.key.src))
+		client = ident_resolve(addr_v4(&hit.key.src), &via);
+	else
+		client = ident_resolve6(hit.key.src.b, &via);
 
-	name = label_lookup(hit.client, hit.server, now);
-	if (name)
-		store_relabel_ip(hit.client, hit.server, name);
+	/* an IPv6 source that is no LAN neighbour is not a LAN device */
+	if (client)
+		learn_sni(client, &hit.key.dst, hit.name, now);
 }
 
 static void

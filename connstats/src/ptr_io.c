@@ -90,7 +90,7 @@ ptr_io_close(void)
 }
 
 void
-ptr_io_want(uint32_t ip)
+ptr_io_want(const struct cs_addr *ip)
 {
 	if (ufd.fd < 0)
 		return;

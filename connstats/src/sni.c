@@ -93,67 +93,40 @@ slot_new(void)
 	return old;
 }
 
-static uint32_t
-rd32(const uint8_t *p)
-{
-	return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
-}
-
-static void
-v4_mapped(uint8_t *out, const uint8_t *a)
-{
-	memset(out, 0, 10);
-	out[10] = out[11] = 0xff;
-	memcpy(out + 12, a, 4);
-}
-
 int
 sni_packet(const uint8_t *ip, size_t len, time_t now, struct sni_hit *hit)
 {
-	size_t ihl, tl, thl, off, plen, totlen;
+	struct pkt_l4 p;
+	const uint8_t *tcp;
+	size_t thl, plen;
 	struct sni_key k;
-
-	if (len < 20 || (ip[0] >> 4) != 4 || ip[9] != 6)
-		return 0;
-
-	ihl = (ip[0] & 0xf) * 4;
-	totlen = ((size_t)ip[2] << 8) | ip[3];
-
-	if (ihl < 20 || len < ihl + 20 || totlen < ihl + 20)
-		return 0;
 
 	/* only the first fragment has a TCP header; a fragmented hello is not
 	 * worth the trouble */
-	if (((ip[6] & 0x3f) << 8 | ip[7]) != 0)
+	if (!pkt_parse(ip, len, false, &p) || p.proto != 6 || p.avail < 20)
 		return 0;
 
-	tl = totlen < len ? totlen : len;	/* the snap length may cut it */
-	thl = (size_t)(ip[ihl + 12] >> 4) * 4;
+	tcp = ip + p.off;
+	thl = (size_t)(tcp[12] >> 4) * 4;
 
-	if (thl < 20 || tl < ihl + thl)
+	if (thl < 20 || p.avail < thl)
 		return 0;
 
 	/* SYN, RST: no data worth reading (FIN with data is fine) */
-	if (ip[ihl + 13] & 0x06)
+	if (tcp[13] & 0x06)
 		return 0;
 
-	off = ihl + thl;
-	plen = tl - off;
+	plen = p.avail - thl;
 	if (!plen)
 		return 0;
 
 	memset(&k, 0, sizeof(k));
-	v4_mapped(k.src, ip + 12);
-	v4_mapped(k.dst, ip + 16);
-	k.sport = (ip[ihl] << 8) | ip[ihl + 1];
-	k.dport = (ip[ihl + 2] << 8) | ip[ihl + 3];
+	k.src = p.src;
+	k.dst = p.dst;
+	k.sport = pkt_be16(tcp);
+	k.dport = pkt_be16(tcp + 2);
 
-	if (!sni_segment(&k, rd32(ip + ihl + 4), ip + off, plen, now, hit))
-		return 0;
-
-	hit->client = rd32(ip + 12);
-	hit->server = rd32(ip + 16);
-	return 1;
+	return sni_segment(&k, pkt_be32(tcp + 4), tcp + thl, plen, now, hit);
 }
 
 int
@@ -163,7 +136,6 @@ sni_segment(const struct sni_key *k, uint32_t seq, const uint8_t *pl, size_t ple
 	struct slot *s;
 	int r;
 
-	hit->client = hit->server = 0;
 	hit->key = *k;
 
 	sni_gc(now);

@@ -199,8 +199,7 @@ flow_event(const struct ct_flow *f)
 		add_bypass(d, BYP_DOH, "doh", &f->dst);
 
 	if (remote) {
-		const char *label = v6 ? doh_label_addr(f->dst.b) :
-		                    label_lookup(src4, dst4, cs_mono());
+		const char *label = label_lookup(id, &f->dst, cs_mono());
 		char ipb[INET6_ADDRSTRLEN];
 
 		if (!label) {

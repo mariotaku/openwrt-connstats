@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <time.h>
 
+#include "addr.h"
+
 /*
  * Reverse DNS hint for destinations that are still a bare address. The
  * answer is never a label and never a merge key: it is a separate, unverified
@@ -28,18 +30,18 @@
 #define PTR_NEG_TTL	3600		/* no name / NXDOMAIN */
 #define PTR_FAIL_TTL	600		/* timeout, SERVFAIL, garbage */
 #define PTR_MAX_INFLIGHT 4
-#define PTR_QUERY_MAX	96		/* room for an ip6.arpa name later */
+#define PTR_QUERY_MAX	96		/* room for an ip6.arpa name (90 bytes) */
 
 /* `now` is monotonic seconds throughout */
 
-/* Ask for the name of ip (host order) unless it is cached (positive or
+/* Ask for the name of ip (either family) unless it is cached (positive or
  * negative, not yet expired) or already asked for. Costs nothing but a table
  * slot. */
-void ptr_want(uint32_t ip, time_t now);
+void ptr_want(const struct cs_addr *ip, time_t now);
 
 /* The cached name of ip, or NULL (unknown, negative, expired). The pointer
  * is valid until the next call into this module. */
-const char *ptr_lookup(uint32_t ip, time_t now);
+const char *ptr_lookup(const struct cs_addr *ip, time_t now);
 
 /* Build the next query to send, if the rate limits allow: writes the packet to
  * buf (at least PTR_QUERY_MAX bytes) and returns its length, or 0. */
@@ -63,7 +65,9 @@ extern unsigned long ptr_stat_sent, ptr_stat_answers, ptr_stat_names, ptr_stat_n
 /* queries still allowed in the current 24 h window */
 unsigned ptr_budget_left(time_t now);
 
-/* for tests: the packet for a query and the "d.c.b.a.in-addr.arpa" name */
-size_t ptr_build_query(uint32_t ip, uint16_t id, uint8_t *buf, size_t bufsz);
+/* for tests: the packet for a query, and the reverse name it asks for
+ * ("d.c.b.a.in-addr.arpa", or 32 nibbles and "ip6.arpa"; `len` at least 73) */
+size_t ptr_build_query(const struct cs_addr *ip, uint16_t id, uint8_t *buf, size_t bufsz);
+void ptr_rev_name(const struct cs_addr *ip, char *name, size_t len);
 
 #endif

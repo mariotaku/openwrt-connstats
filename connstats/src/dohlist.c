@@ -5,12 +5,15 @@
 #include <arpa/inet.h>
 
 #include "connstats.h"
+#include "addr.h"
 #include "dohlist.h"
 
-/* Addresses are kept in 16 byte form (IPv4 v4-mapped) so that IPv6 resolvers
- * (2001:4860:4860::8888 ...) can be added to the table later without changing
- * its layout: an entry is just another 16 byte key. */
+/* Addresses are kept in 16 byte form (IPv4 v4-mapped): an entry is just a 16
+ * byte key, IPv4 or IPv6. */
 #define IP4(a, b, c, d) { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, (a), (b), (c), (d) }
+#define IP6(a, b, c, d, e, f, g, h) \
+	{ (a) >> 8, (a) & 0xff, (b) >> 8, (b) & 0xff, (c) >> 8, (c) & 0xff, (d) >> 8, (d) & 0xff, \
+	  (e) >> 8, (e) & 0xff, (f) >> 8, (f) & 0xff, (g) >> 8, (g) & 0xff, (h) >> 8, (h) & 0xff }
 
 static const struct {
 	uint8_t ip[16];
@@ -36,6 +39,25 @@ static const struct {
 	{ IP4(94, 140, 15, 15),    "dns.adguard-dns.com" },
 	{ IP4(223, 5, 5, 5),       "dns.alidns.com" },
 	{ IP4(223, 6, 6, 6),       "dns.alidns.com" },
+
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111), "one.one.one.one" },
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001), "one.one.one.one" },
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1112), "security.cloudflare-dns.com" },
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1002), "security.cloudflare-dns.com" },
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1113), "family.cloudflare-dns.com" },
+	{ IP6(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1003), "family.cloudflare-dns.com" },
+	{ IP6(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), "dns.google" },
+	{ IP6(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844), "dns.google" },
+	{ IP6(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x00fe),      "dns.quad9.net" },
+	{ IP6(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0009),      "dns.quad9.net" },
+	{ IP6(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0010),      "dns10.quad9.net" },
+	{ IP6(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0011),      "dns11.quad9.net" },
+	{ IP6(0x2620, 0x0119, 0x0035, 0, 0, 0, 0, 0x0035), "resolver1.opendns.com" },
+	{ IP6(0x2620, 0x0119, 0x0053, 0, 0, 0, 0, 0x0053), "resolver2.opendns.com" },
+	{ IP6(0x2a10, 0x50c0, 0, 0, 0, 0, 0x0ad1, 0x00ff), "dns.adguard-dns.com" },
+	{ IP6(0x2a10, 0x50c0, 0, 0, 0, 0, 0x0ad2, 0x00ff), "dns.adguard-dns.com" },
+	{ IP6(0x2400, 0x3200, 0, 0, 0, 0, 0, 0x0001),      "dns.alidns.com" },
+	{ IP6(0x2400, 0x3200, 0xbaba, 0, 0, 0, 0, 0x0001), "dns.alidns.com" },
 };
 
 struct extra {
@@ -46,6 +68,14 @@ struct extra {
 static bool use_builtin = true;
 static struct extra extra[DOH_MAX_EXTRA];
 static int n_extra;
+
+static bool
+addr_unspec6(const struct cs_addr *a)
+{
+	static const uint8_t zero[16];
+
+	return !memcmp(a->b, zero, 16);
+}
 
 static void
 map4(uint32_t ip, uint8_t out[16])
@@ -95,9 +125,9 @@ name_norm(const char *in, size_t len, char *out)
 bool
 doh_add(const char *text)
 {
-	char ipbuf[INET_ADDRSTRLEN + 1], name[DOH_NAME_MAX] = "";
+	char ipbuf[INET6_ADDRSTRLEN + 1], name[DOH_NAME_MAX] = "";
 	const char *p, *np;
-	struct in_addr a;
+	struct cs_addr a;
 	size_t n;
 	uint8_t ip[16];
 	int i;
@@ -118,12 +148,13 @@ doh_add(const char *text)
 	memcpy(ipbuf, p, n);
 	ipbuf[n] = 0;
 
-	if (inet_pton(AF_INET, ipbuf, &a) != 1 || !a.s_addr) {
+	/* an address of either family, but not "0.0.0.0" or "::" */
+	if (!addr_parse(ipbuf, &a) || (addr_is4(&a) ? !addr_v4(&a) : addr_unspec6(&a))) {
 		cs_log_info("doh_server: ignoring invalid address '%s'", text);
 		return false;
 	}
 
-	map4(ntohl(a.s_addr), ip);
+	memcpy(ip, a.b, 16);
 
 	np = p + n;
 	np += strspn(np, " \t");

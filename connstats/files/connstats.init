@@ -46,17 +46,25 @@ fw_reload() {
 	/etc/init.d/firewall reload >/dev/null 2>&1
 }
 
+# the SNI rule of one family, on one line
+sni_rule_for() {
+	echo $(lan_iif) meta nfproto $1 meta l4proto tcp th dport '{ 443, 8883 }' ct original packets 3-8 @ih,0,16 0x1603 log group $sni_group snaplen 1600
+}
+
 # prints "changed" if a rule file was created or modified
 gen_rules() {
 	local ch rule sni_rule changed=
-	rule="meta nfproto ipv4 udp sport 53 log group $group snaplen 512"
+	# DNS replies to LAN clients, IPv4 and IPv6 (a v6 client's replies come
+	# from the resolver it was told, often not the router)
+	rule="meta nfproto ipv4 udp sport 53 log group $group snaplen 512
+meta nfproto ipv6 udp sport 53 log group $group snaplen 512"
 
 	# TLS ClientHello of LAN clients (forward chain only): the first segments
 	# of a stream, packets 3 to 8 in on the original side (SYN, ACK, hello),
 	# with the TLS handshake record type in the first payload bytes. A
-	# post-quantum hello needs the whole 1500 byte segment.
-	sni_rule="$(lan_iif) meta nfproto ipv4 meta l4proto tcp th dport { 443, 8883 } ct original packets 3-8 @ih,0,16 0x1603 log group $sni_group snaplen 1600"
-	sni_rule="$(echo $sni_rule)"
+	# post-quantum hello needs the whole 1500 byte segment. Both families.
+	sni_rule="$(sni_rule_for ipv4)
+$(sni_rule_for ipv6)"
 
 	mkdir -p "$NFTDIR"
 	for ch in forward output; do

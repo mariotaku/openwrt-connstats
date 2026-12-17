@@ -4,12 +4,14 @@
 
 #include <stdint.h>
 
+#include "addr.h"
+
 /* The non-blocking UDP socket to the router's own resolver (127.0.0.1:53)
  * and the one-second timer that paces the queries of ptr.c. */
 int ptr_io_open(void);
 void ptr_io_close(void);
 
-/* ask for the reverse name of ip (host order); no-op while closed */
-void ptr_io_want(uint32_t ip);
+/* ask for the reverse name of ip (either family); no-op while closed */
+void ptr_io_want(const struct cs_addr *ip);
 
 #endif

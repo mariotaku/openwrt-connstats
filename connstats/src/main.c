@@ -570,11 +570,20 @@ cfg_load(void)
 	return 0;
 }
 
-/* the name some client looked up for this address (that client's first) */
+/* the name this device (or, failing that, any device) knows the address by */
 static const char *
-sweep_lookup(uint32_t client, uint32_t rip, void *ctx UNUSED)
+sweep_lookup(uint64_t client, const struct cs_addr *rip, void *ctx UNUSED)
 {
 	return label_lookup(client, rip, cs_mono());
+}
+
+/* a name map saved before the clients became device identities */
+static uint64_t
+legacy_client(uint32_t ip)
+{
+	uint64_t via;
+
+	return ident_resolve(ip, &via);
 }
 
 /* ---- timers --------------------------------------------------------- */
@@ -982,7 +991,10 @@ main(int argc, char **argv)
 	/* the names devices looked up before a restart: flows that were opened
 	 * then are labelled from them instead of showing a bare address */
 	{
-		int n = dnsmap_load(CS_DNSMAP_FILE, cs_mono(), time(NULL));
+		int n;
+
+		dnsmap_legacy_client = legacy_client;
+		n = dnsmap_load(CS_DNSMAP_FILE, cs_mono(), time(NULL));
 
 		if (n >= 0)
 			cs_log_info("restored %d name map entries", n);

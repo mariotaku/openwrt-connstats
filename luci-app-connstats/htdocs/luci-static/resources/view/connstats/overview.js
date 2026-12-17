@@ -177,7 +177,9 @@ return view.extend({
 			    ts = p ? p.last_seen : (d.last_present || 0),
 			    age = p ? p.age : (ts ? Math.max(0, Math.floor(Date.now() / 1000) - ts) : 0);
 
-			return { d: d, id: id, tracked: !id.noMac && isTracked(d.mac), seen: ts, age: age };
+			/* an IPv6 bucket is selected like its extender's MAC */
+			return { d: d, id: id, tracked: id.bucket ? isTracked(id.bucketMac) : (!id.noMac && isTracked(d.mac)),
+			         seen: ts, age: age };
 		}), rv = { tracked: [], untracked: [] };
 
 		items.sort(function(a, b) {
@@ -207,7 +209,14 @@ return view.extend({
 
 			cb.checked = it.tracked;
 
-			if (id.noMac) {
+			if (id.bucket) {
+				/* information only: no checkbox, nothing to switch */
+				cb = E('span', {
+					'style': 'opacity:.7',
+					'title': _('Selected together with the extender %s').format(id.bucketMac)
+				}, it.tracked ? '\u2713' : '\u2014');
+			}
+			else if (id.noMac) {
 				cb.disabled = true;
 				cb.title = _('Selection works by MAC address; this device has none');
 			}

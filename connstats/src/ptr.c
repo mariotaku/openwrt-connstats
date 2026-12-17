@@ -9,7 +9,7 @@
 enum { E_FREE, E_WANT, E_SENT, E_DONE };
 
 struct ent {
-	uint32_t ip;
+	struct cs_addr ip;
 	uint8_t state;
 	time_t expires;		/* E_DONE: when the answer goes stale */
 	char *name;		/* E_DONE with a name; else NULL */
@@ -18,7 +18,7 @@ struct ent {
 struct inflight {
 	bool used;
 	uint16_t id;
-	uint32_t ip;
+	struct cs_addr ip;
 	time_t sent;
 };
 
@@ -34,12 +34,12 @@ unsigned long ptr_stat_sent, ptr_stat_answers, ptr_stat_names, ptr_stat_negative
               ptr_stat_timeouts, ptr_stat_budget_denied;
 
 static struct ent *
-find(uint32_t ip)
+find(const struct cs_addr *ip)
 {
 	size_t i;
 
 	for (i = 0; i < PTR_CACHE_MAX; i++)
-		if (cache[i].state != E_FREE && cache[i].ip == ip)
+		if (cache[i].state != E_FREE && addr_eq(&cache[i].ip, ip))
 			return &cache[i];
 
 	return NULL;
@@ -93,7 +93,7 @@ slot_for_new(time_t now)
 }
 
 void
-ptr_want(uint32_t ip, time_t now)
+ptr_want(const struct cs_addr *ip, time_t now)
 {
 	struct ent *e = find(ip);
 
@@ -111,13 +111,13 @@ ptr_want(uint32_t ip, time_t now)
 	if (!e)
 		return;
 
-	e->ip = ip;
+	e->ip = *ip;
 	e->state = E_WANT;
 	nwant++;
 }
 
 const char *
-ptr_lookup(uint32_t ip, time_t now)
+ptr_lookup(const struct cs_addr *ip, time_t now)
 {
 	struct ent *e = find(ip);
 
@@ -145,17 +145,39 @@ rnd(void)
 	return rng;
 }
 
-/* The reverse name of an address, "d.c.b.a.in-addr.arpa" for IPv4. The one
- * place that knows the form: ip6.arpa (nibbles) goes here later. */
-static void
-rev_name(uint32_t ip, char *name, size_t len)
+/* The reverse name of an address: "d.c.b.a.in-addr.arpa" for IPv4, the 32
+ * nibbles least significant first and "ip6.arpa" for IPv6. The one place that
+ * knows the forms. */
+void
+ptr_rev_name(const struct cs_addr *ip, char *name, size_t len)
 {
-	snprintf(name, len, "%u.%u.%u.%u.in-addr.arpa",
-	         ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, ip >> 24);
+	static const char hex[] = "0123456789abcdef";
+	int i;
+
+	if (addr_is4(ip)) {
+		snprintf(name, len, "%u.%u.%u.%u.in-addr.arpa",
+		         ip->b[15], ip->b[14], ip->b[13], ip->b[12]);
+		return;
+	}
+
+	if (len < 73) {
+		if (len)
+			name[0] = 0;
+		return;
+	}
+
+	for (i = 15; i >= 0; i--) {
+		*name++ = hex[ip->b[i] & 0xf];
+		*name++ = '.';
+		*name++ = hex[ip->b[i] >> 4];
+		*name++ = '.';
+	}
+
+	strcpy(name, "ip6.arpa");
 }
 
 size_t
-ptr_build_query(uint32_t ip, uint16_t id, uint8_t *buf, size_t bufsz)
+ptr_build_query(const struct cs_addr *ip, uint16_t id, uint8_t *buf, size_t bufsz)
 {
 	char name[80];
 	size_t pos = 12, i = 0;
@@ -163,7 +185,7 @@ ptr_build_query(uint32_t ip, uint16_t id, uint8_t *buf, size_t bufsz)
 	if (bufsz < PTR_QUERY_MAX)
 		return 0;
 
-	rev_name(ip, name, sizeof(name));
+	ptr_rev_name(ip, name, sizeof(name));
 
 	memset(buf, 0, 12);
 	buf[0] = id >> 8;
@@ -244,7 +266,7 @@ ptr_next_query(time_t now, uint8_t *buf, size_t bufsz)
 		return 0;
 
 	f->id = rnd() >> 8;
-	n = ptr_build_query(pick->ip, f->id, buf, bufsz);
+	n = ptr_build_query(&pick->ip, f->id, buf, bufsz);
 	if (!n)
 		return 0;
 
@@ -298,42 +320,70 @@ ptr_expire(time_t now)
 
 		f->used = false;
 		ptr_stat_timeouts++;
-		e = find(f->ip);
+		e = find(&f->ip);
 
 		if (e && e->state == E_SENT)
 			finish(e, NULL, PTR_FAIL_TTL, now);
 	}
 }
 
-/* "d.c.b.a.in-addr.arpa" -> a.b.c.d host order */
+/* "d.c.b.a.in-addr.arpa" or "<32 nibbles>.ip6.arpa" -> the address */
 static bool
-parse_rev(const char *q, uint32_t *ip)
+parse_rev(const char *q, struct cs_addr *ip)
 {
 	unsigned o[4];
-	int n = 0, i;
+	int i;
 	const char *p = q;
 
-	for (i = 0; i < 4; i++) {
-		char *end;
-		unsigned long v;
+	if (*p >= '0' && *p <= '9' && strlen(q) < 40) {
+		for (i = 0; i < 4; i++) {
+			char *end;
+			unsigned long v;
 
-		if (*p < '0' || *p > '9')
+			if (*p < '0' || *p > '9')
+				return false;
+
+			v = strtoul(p, &end, 10);
+			if (end - p > 3 || v > 255 || *end != '.')
+				return false;
+
+			o[i] = v;
+			p = end + 1;
+		}
+
+		if (strcmp(p, "in-addr.arpa"))
 			return false;
 
-		v = strtoul(p, &end, 10);
-		if (end - p > 3 || v > 255 || *end != '.')
-			return false;
-
-		o[i] = v;
-		p = end + 1;
-		n++;
+		addr_from4(ip, (o[3] << 24) | (o[2] << 16) | (o[1] << 8) | o[0]);
+		return true;
 	}
 
-	if (strcmp(p, "in-addr.arpa"))
+	/* 32 "x." pairs, then ip6.arpa */
+	if (strlen(q) != 72 || strcmp(q + 64, "ip6.arpa"))
 		return false;
 
-	*ip = (o[3] << 24) | (o[2] << 16) | (o[1] << 8) | o[0];
-	return n == 4;
+	for (i = 0; i < 32; i++) {
+		char c = q[2 * i];
+		int v;
+
+		if (q[2 * i + 1] != '.')
+			return false;
+
+		if (c >= '0' && c <= '9')
+			v = c - '0';
+		else if (c >= 'a' && c <= 'f')
+			v = c - 'a' + 10;
+		else
+			return false;
+
+		/* the first nibble is the last of the address */
+		if (i & 1)
+			ip->b[15 - i / 2] |= v << 4;
+		else
+			ip->b[15 - i / 2] = v;
+	}
+
+	return true;
 }
 
 /* keep what is safe to print and to put in a JSON string: letters, digits,
@@ -363,7 +413,7 @@ ptr_handle_reply(const uint8_t *pkt, size_t len, time_t now)
 	static struct dns_ptr_result res;
 	struct inflight *f = NULL;
 	struct ent *e;
-	uint32_t ip;
+	struct cs_addr ip;
 	size_t i;
 	int r;
 
@@ -375,7 +425,7 @@ ptr_handle_reply(const uint8_t *pkt, size_t len, time_t now)
 		return false;
 
 	for (i = 0; i < PTR_MAX_INFLIGHT; i++)
-		if (infl[i].used && infl[i].ip == ip && infl[i].id == ((pkt[0] << 8) | pkt[1])) {
+		if (infl[i].used && addr_eq(&infl[i].ip, &ip) && infl[i].id == ((pkt[0] << 8) | pkt[1])) {
 			f = &infl[i];
 			break;
 		}
@@ -386,7 +436,7 @@ ptr_handle_reply(const uint8_t *pkt, size_t len, time_t now)
 	f->used = false;
 	ptr_stat_answers++;
 
-	e = find(ip);
+	e = find(&ip);
 	if (!e || e->state != E_SENT)
 		return true;
 

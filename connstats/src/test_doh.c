@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 
 #include "connstats.h"
+#include "addr.h"
 #include "dohlist.h"
 
 static int failures, checks;
@@ -45,12 +46,13 @@ int main(void)
 	/* invalid entries are ignored and logged */
 	CHECK(!doh_add("not-an-ip"));
 	CHECK(!doh_add("256.1.1.1"));
-	CHECK(!doh_add("2001:db8::1"));
+	CHECK(!doh_add("2001:db8::1::2"));
+	CHECK(!doh_add("::"));
 	CHECK(!doh_add("192.0.2"));
 	CHECK(!doh_add(""));
 	CHECK(!doh_add("0.0.0.0"));
 	CHECK(!doh_add(NULL));
-	CHECK(logged == 7);
+	CHECK(logged == 8);
 	CHECK(doh_extra_count() == 1);
 
 	/* built-in off: only the extras */
@@ -139,6 +141,65 @@ int main(void)
 	CHECK(doh_add("192.0.2.60 only.example.com"));
 	CHECK(!strcmp(doh_label(ip("192.0.2.60")), "only.example.com"));
 	CHECK(doh_label(ip("1.1.1.1")) == NULL);
+
+	/* IPv6: the built-in list, with names, and configured entries */
+	{
+		static const struct { const char *ip, *name; } v6[] = {
+			{ "2001:4860:4860::8888", "dns.google" },
+			{ "2001:4860:4860::8844", "dns.google" },
+			{ "2606:4700:4700::1111", "one.one.one.one" },
+			{ "2606:4700:4700::1001", "one.one.one.one" },
+			{ "2606:4700:4700::1112", "security.cloudflare-dns.com" },
+			{ "2606:4700:4700::1002", "security.cloudflare-dns.com" },
+			{ "2606:4700:4700::1113", "family.cloudflare-dns.com" },
+			{ "2606:4700:4700::1003", "family.cloudflare-dns.com" },
+			{ "2620:fe::fe", "dns.quad9.net" },
+			{ "2620:fe::9", "dns.quad9.net" },
+			{ "2620:fe::10", "dns10.quad9.net" },
+			{ "2620:fe::11", "dns11.quad9.net" },
+			{ "2620:119:35::35", "resolver1.opendns.com" },
+			{ "2620:119:53::53", "resolver2.opendns.com" },
+			{ "2a10:50c0::ad1:ff", "dns.adguard-dns.com" },
+			{ "2a10:50c0::ad2:ff", "dns.adguard-dns.com" },
+			{ "2400:3200::1", "dns.alidns.com" },
+			{ "2400:3200:baba::1", "dns.alidns.com" },
+		};
+		size_t k;
+		struct cs_addr a;
+
+		doh_reset(true);
+		for (k = 0; k < sizeof(v6) / sizeof(v6[0]); k++) {
+			CHECK(addr_parse(v6[k].ip, &a) && !addr_is4(&a));
+			CHECK(doh_match_addr(a.b));
+			CHECK(doh_label_addr(a.b) && !strcmp(doh_label_addr(a.b), v6[k].name));
+		}
+
+		/* near misses are not resolvers */
+		CHECK(addr_parse("2001:4860:4860::8889", &a) && !doh_match_addr(a.b));
+		CHECK(addr_parse("2001:db8::1", &a) && !doh_match_addr(a.b) && !doh_label_addr(a.b));
+		CHECK(addr_parse("2606:4700:4700::1110", &a) && !doh_match_addr(a.b));
+
+		/* v4-mapped is the v4 resolver, not a v6 one */
+		CHECK(addr_parse("::ffff:8.8.8.8", &a) && doh_match_addr(a.b));
+
+		/* built-in off: none of them */
+		doh_reset(false);
+		CHECK(addr_parse("2001:4860:4860::8888", &a) && !doh_match_addr(a.b));
+
+		/* configured IPv6 entries, with and without a name; a name overrides the built-in */
+		doh_reset(true);
+		logged = 0;
+		CHECK(doh_add("2001:db8::53"));
+		CHECK(doh_add("2001:db8::54 dns6.example.com"));
+		CHECK(doh_add("  2001:4860:4860::8888 mine6.example.com"));
+		CHECK(logged == 0 && doh_extra_count() == 3);
+		CHECK(addr_parse("2001:db8::53", &a) && doh_match_addr(a.b) && doh_label_addr(a.b) == NULL);
+		CHECK(addr_parse("2001:db8::54", &a) && !strcmp(doh_label_addr(a.b), "dns6.example.com"));
+		CHECK(addr_parse("2001:4860:4860::8888", &a) && !strcmp(doh_label_addr(a.b), "mine6.example.com"));
+		CHECK(addr_parse("2001:4860:4860::8844", &a) && !strcmp(doh_label_addr(a.b), "dns.google"));
+		CHECK(doh_add("2001:db8::53"));		/* duplicate */
+		CHECK(doh_extra_count() == 3);
+	}
 
 	printf("test_doh: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

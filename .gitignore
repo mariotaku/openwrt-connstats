@@ -10,3 +10,5 @@ connstats/src/test_flow
 connstats/src/test_sni
 connstats/src/test_label
 connstats/src/test_ptr
+connstats/src/test_pkt
+connstats/src/test_learn

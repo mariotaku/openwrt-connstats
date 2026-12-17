@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "addr.h"
 #include "tls.h"
 #include "sni.h"
 
@@ -304,7 +305,8 @@ test_reassembly(void)
 		pl = packet(p, CLIENT, SERVER, 40000, 443, 1, 0x18, h, sn);
 		CHECK(sni_packet(p, pl, t, &hit) == 1);
 		CHECK(!strcmp(hit.name, "one.example.com"));
-		CHECK(hit.client == CLIENT && hit.server == SERVER && hit.key.dport == 443);
+		CHECK(addr_is4(&hit.key.src) && addr_v4(&hit.key.src) == CLIENT &&
+		      addr_is4(&hit.key.dst) && addr_v4(&hit.key.dst) == SERVER && hit.key.dport == 443);
 		CHECK(sni_mem() == base0);
 	}
 
@@ -381,18 +383,18 @@ test_segment_v6(void)
 	struct sni_hit hit;
 
 	memset(&k, 0, sizeof(k));
-	k.src[0] = 0x20; k.src[1] = 0x01; k.src[2] = 0x0d; k.src[3] = 0xb8; k.src[15] = 2;
-	k.dst[0] = 0x20; k.dst[1] = 0x01; k.dst[2] = 0x0d; k.dst[3] = 0xb8; k.dst[15] = 1;
+	k.src.b[0] = 0x20; k.src.b[1] = 0x01; k.src.b[2] = 0x0d; k.src.b[3] = 0xb8; k.src.b[15] = 2;
+	k.dst.b[0] = 0x20; k.dst.b[1] = 0x01; k.dst.b[2] = 0x0d; k.dst.b[3] = 0xb8; k.dst.b[15] = 1;
 	k.sport = 50000;
 	k.dport = 443;
 	k2 = k;
-	k2.src[15] = 3;
+	k2.src.b[15] = 3;
 
 	sni_clear();
 	CHECK(sni_segment(&k, 10, h, cut, 1, &hit) == 0);
 	CHECK(sni_segment(&k2, 10 + cut, h + cut, n - cut, 1, &hit) == 0);	/* other host */
 	CHECK(sni_segment(&k, 10 + cut, h + cut, n - cut, 1, &hit) == 1);
-	CHECK(!strcmp(hit.name, "v6.example.com") && hit.client == 0 && hit.key.src[15] == 2);
+	CHECK(!strcmp(hit.name, "v6.example.com") && hit.key.src.b[15] == 2);
 	sni_clear();
 }
 
@@ -474,12 +476,187 @@ test_packets(void)
 	}
 }
 
+/* ---- an IPv6/TCP packet around a payload ---------------------------- */
+
+/* `ext` is a list of extension headers, each {next header is filled in, type, length byte, bytes}
+ * given as raw blobs; the first byte of every blob is its type */
+struct ext {
+	uint8_t type;
+	size_t len;		/* bytes, a multiple of 8 (AH: of 4) */
+};
+
+static size_t
+packet6(uint8_t *out, const uint8_t src[16], const uint8_t dst[16], unsigned sport, unsigned dport,
+        uint32_t seq, unsigned flags, const uint8_t *pl, size_t plen,
+        const struct ext *ext, int next)
+{
+	size_t pos = 40, exts = 0, tot;
+	uint8_t nh = 6;
+	int i;
+
+	for (i = 0; i < next; i++)
+		exts += ext[i].len;
+
+	memset(out, 0, 40 + exts + 20);
+	out[0] = 0x60;
+	tot = exts + 20 + plen;
+	put16(out + 4, tot);
+	out[7] = 64;
+	memcpy(out + 8, src, 16);
+	memcpy(out + 24, dst, 16);
+
+	if (next)
+		nh = ext[0].type;
+	out[6] = nh;
+
+	for (i = 0; i < next; i++) {
+		out[pos] = i + 1 < next ? ext[i + 1].type : 6;
+		if (ext[i].type == 51)
+			out[pos + 1] = ext[i].len / 4 - 2;
+		else if (ext[i].type == 44)
+			out[pos + 1] = 0;
+		else
+			out[pos + 1] = ext[i].len / 8 - 1;
+		pos += ext[i].len;
+	}
+
+	put16(out + pos, sport);
+	put16(out + pos + 2, dport);
+	out[pos + 4] = seq >> 24; out[pos + 5] = seq >> 16; out[pos + 6] = seq >> 8; out[pos + 7] = seq;
+	out[pos + 12] = 0x50;
+	out[pos + 13] = flags;
+	if (plen)
+		memcpy(out + pos + 20, pl, plen);
+	return 40 + tot;
+}
+
+static const uint8_t C6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 };
+static const uint8_t S6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+
+static void
+test_packets6(void)
+{
+	uint8_t h[4096], p[4096], q[128];
+	struct opt o = { .sni = "six.example.com" };
+	size_t n = build(&o, h, sizeof(h)), pl, i;
+	struct sni_hit hit;
+	time_t t = 7000;
+	static const struct ext hop[] = { { 0, 8 } };
+	static const struct ext two[] = { { 0, 8 }, { 60, 16 } };
+	static const struct ext ah[] = { { 51, 24 } };
+	static const struct ext rt[] = { { 43, 24 }, { 60, 8 } };
+	static const struct ext frag[] = { { 44, 8 } };
+	static const struct ext many[] = { { 0, 8 }, { 60, 8 }, { 60, 8 }, { 60, 8 }, { 60, 8 } };
+
+	sni_clear();
+
+	/* a plain packet */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, NULL, 0);
+	CHECK(sni_packet(p, pl, t, &hit) == 1);
+	CHECK(!strcmp(hit.name, "six.example.com"));
+	CHECK(!addr_is4(&hit.key.src) && !memcmp(hit.key.src.b, C6, 16) &&
+	      !memcmp(hit.key.dst.b, S6, 16) && hit.key.sport == 40000 && hit.key.dport == 443);
+
+	/* extension headers are skipped: hop-by-hop, destination options, routing, AH */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, hop, 1);
+	CHECK(sni_packet(p, pl, t, &hit) == 1 && hit.key.dport == 443);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, two, 2);
+	CHECK(sni_packet(p, pl, t, &hit) == 1);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, ah, 1);
+	CHECK(sni_packet(p, pl, t, &hit) == 1);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, rt, 2);
+	CHECK(sni_packet(p, pl, t, &hit) == 1);
+
+	/* a fragment header: a fragmented hello is not read, even the first one */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, frag, 1);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+
+	/* more headers than the walk allows */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, many, 5);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+
+	/* not TCP (UDP, ESP, no next header), SYN, no payload, zero payload length (jumbo) */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, NULL, 0);
+	p[6] = 17;
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	p[6] = 50;
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	p[6] = 59;
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	p[6] = 6;
+	CHECK(sni_packet(p, pl, t, &hit) == 1);
+	put16(p + 4, 0);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x02, h, n, NULL, 0);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x10, h, 0, NULL, 0);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+
+	/* an extension header that claims more than the packet has */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, hop, 1);
+	p[41] = 200;
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, ah, 1);
+	p[41] = 255;
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+
+	/* a payload length longer than the capture (snap length) or shorter than the TCP header */
+	pl = packet6(p, C6, S6, 40000, 443, 1, 0x18, h, n, NULL, 0);
+	CHECK(sni_packet(p, 60, t, &hit) == 0);
+	put16(p + 4, 10);
+	CHECK(sni_packet(p, pl, t, &hit) == 0);
+
+	/* a hello in two segments, over IPv6 */
+	{
+		struct opt big = { .sni = "pq6.example.com", .keyshare = 1700 };
+		uint8_t hb[4096], a[2048];
+		size_t bn = build(&big, hb, sizeof(hb)), cut = 1300, al;
+
+		pl = packet6(a, C6, S6, 40001, 443, 100, 0x18, hb, cut, NULL, 0);
+		al = packet6(p, C6, S6, 40001, 443, 100 + cut, 0x18, hb + cut, bn - cut, hop, 1);
+		CHECK(sni_packet(a, pl, t, &hit) == 0);
+		CHECK(sni_packet(p, al, t, &hit) == 1 && !strcmp(hit.name, "pq6.example.com"));
+	}
+
+	/* the same stream over IPv4 is another stream: no cross-family reassembly */
+	{
+		struct opt big = { .sni = "mixed.example.com", .keyshare = 1700 };
+		uint8_t hb[4096], a[2048];
+		size_t bn = build(&big, hb, sizeof(hb)), cut = 1300;
+
+		pl = packet6(a, C6, S6, 40002, 443, 100, 0x18, hb, cut, NULL, 0);
+		CHECK(sni_packet(a, pl, t, &hit) == 0);
+		pl = packet(p, CLIENT, SERVER, 40002, 443, 100 + cut, 0x18, hb + cut, bn - cut);
+		CHECK(sni_packet(p, pl, t, &hit) == 0);
+		sni_clear();
+	}
+
+	/* every cut of a packet with headers, and damaged header bytes: no crash */
+	pl = packet6(p, C6, S6, 40003, 443, 1, 0x18, h, n, two, 2);
+	for (i = 0; i <= pl; i++)
+		sni_packet(p, i, t, &hit);
+
+	for (i = 0; i < 104; i++) {
+		unsigned v;
+
+		for (v = 0; v < 256; v += 51) {
+			memcpy(q, p, 104);
+			q[i] = v;
+			sni_packet(q, 104, t, &hit);
+			sni_packet(q, 104 + 5, t, &hit);
+		}
+	}
+
+	sni_clear();
+}
+
 int main(void)
 {
 	test_parser();
 	test_hostile();
 	test_reassembly();
 	test_packets();
+	test_packets6();
 	test_segment_v6();
 	sni_clear();
 

@@ -18,7 +18,7 @@
 struct entry {
 	struct entry *hnext;
 	struct list_head lru;
-	uint32_t client;
+	uint64_t client;
 	uint8_t addr[16];
 	time_t ts;
 	char name[];
@@ -55,11 +55,13 @@ init(void)
 }
 
 static uint32_t
-hash(uint32_t client, const uint8_t *addr)
+hash(uint64_t client, const uint8_t *addr)
 {
-	uint32_t h = 2166136261u ^ client;
+	uint32_t h = 2166136261u ^ (uint32_t)client;
 	int i;
 
+	h *= 16777619u;
+	h ^= (uint32_t)(client >> 32);
 	h *= 16777619u;
 	for (i = 0; i < 16; i++) {
 		h ^= addr[i];
@@ -87,7 +89,7 @@ drop(struct pool *p, struct entry *e)
 }
 
 static struct entry *
-find(struct pool *p, uint32_t client, const uint8_t *addr)
+find(struct pool *p, uint64_t client, const uint8_t *addr)
 {
 	struct entry *e;
 
@@ -99,7 +101,7 @@ find(struct pool *p, uint32_t client, const uint8_t *addr)
 }
 
 static void
-put(struct pool *p, uint32_t client, const uint8_t *addr, const char *name, time_t now)
+put(struct pool *p, uint64_t client, const uint8_t *addr, const char *name, time_t now)
 {
 	struct entry *e = find(p, client, addr);
 	size_t nlen = strnlen(name, LABEL_MAX - 1);
@@ -136,7 +138,7 @@ put(struct pool *p, uint32_t client, const uint8_t *addr, const char *name, time
 }
 
 static const char *
-get(struct pool *p, uint32_t client, const uint8_t *addr, time_t now)
+get(struct pool *p, uint64_t client, const uint8_t *addr, time_t now)
 {
 	struct entry *e = find(p, client, addr);
 
@@ -152,78 +154,54 @@ get(struct pool *p, uint32_t client, const uint8_t *addr, time_t now)
 }
 
 static void
-v4_to_16(uint32_t a, uint8_t *out)
-{
-	memset(out, 0, 10);
-	out[10] = out[11] = 0xff;
-	out[12] = a >> 24;
-	out[13] = a >> 16;
-	out[14] = a >> 8;
-	out[15] = a;
-}
-
-static void
-add_kind(int k, uint32_t client, const uint8_t addr[16], const char *name, time_t now)
+add_kind(int k, uint64_t client, const struct cs_addr *addr, const char *name, time_t now)
 {
 	init();
-	put(&per_client_k[k], client, addr, name, now);
-	put(&global_k[k], 0, addr, name, now);
+
+	if (client)
+		put(&per_client_k[k], client, addr->b, name, now);
+
+	put(&global_k[k], 0, addr->b, name, now);
+}
+
+static const char *
+lookup_kind(int k, uint64_t client, const struct cs_addr *addr, time_t now)
+{
+	const char *n = NULL;
+
+	init();
+
+	if (client)
+		n = get(&per_client_k[k], client, addr->b, now);
+
+	if (!n)
+		n = get(&global_k[k], 0, addr->b, now);
+
+	return n;
 }
 
 void
-dnsmap_add6(uint32_t client, const uint8_t addr[16], const char *name, time_t now)
+dnsmap_add(uint64_t client, const struct cs_addr *addr, const char *name, time_t now)
 {
 	add_kind(0, client, addr, name, now);
 }
 
 void
-dnsmap_add_sni4(uint32_t client, uint32_t addr, const char *name, time_t now)
+dnsmap_add_sni(uint64_t client, const struct cs_addr *addr, const char *name, time_t now)
 {
-	uint8_t a[16];
-
-	v4_to_16(addr, a);
-	add_kind(1, client, a, name, now);
+	add_kind(1, client, addr, name, now);
 }
 
 const char *
-dnsmap_lookup_sni4(uint32_t client, uint32_t addr, time_t now)
+dnsmap_lookup_sni(uint64_t client, const struct cs_addr *addr, time_t now)
 {
-	const char *n;
-	uint8_t a[16];
-
-	init();
-	v4_to_16(addr, a);
-
-	n = get(&per_client_k[1], client, a, now);
-	if (!n)
-		n = get(&global_k[1], 0, a, now);
-
-	return n;
-}
-
-void
-dnsmap_add4(uint32_t client, uint32_t addr, const char *name, time_t now)
-{
-	uint8_t a[16];
-
-	v4_to_16(addr, a);
-	dnsmap_add6(client, a, name, now);
+	return lookup_kind(1, client, addr, now);
 }
 
 const char *
-dnsmap_lookup4(uint32_t client, uint32_t addr, time_t now)
+dnsmap_lookup(uint64_t client, const struct cs_addr *addr, time_t now)
 {
-	const char *n;
-	uint8_t a[16];
-
-	init();
-	v4_to_16(addr, a);
-
-	n = get(&per_client, client, a, now);
-	if (!n)
-		n = get(&global, 0, a, now);
-
-	return n;
+	return lookup_kind(0, client, addr, now);
 }
 
 size_t dnsmap_count_client(void) { return per_client.n; }
@@ -267,11 +245,14 @@ dnsmap_clear(void)
 
 /* One line per entry, oldest first so that loading rebuilds the LRU order:
  *   <kind> <client> <addr, 32 hex digits> <absolute expiry, unix time> <name>
- * kind: D per-client DNS, d global DNS, S per-client SNI, s global SNI (the
+ * client: a device identity in decimal (see ident.h). kind: D per-client DNS, d global DNS, S per-client SNI, s global SNI (the
  * client of a global entry is 0). The expiry is wall clock because the
  * monotonic clock restarts with the system; it is the time the entry would
  * have aged out anyway. */
-#define MAP_MAGIC "connstats-dnsmap 1"
+#define MAP_MAGIC "connstats-dnsmap 2"
+#define MAP_MAGIC_V1 "connstats-dnsmap 1"	/* client is an IPv4 address */
+
+uint64_t (*dnsmap_legacy_client)(uint32_t ip);
 
 static const char kind_chr[NKINDS][2] = { { 'D', 'd' }, { 'S', 's' } };
 
@@ -306,7 +287,7 @@ save_pool(FILE *f, const struct pool *p, char chr, time_t mono, time_t wall)
 		if (i++ < skip || left <= 0 || !name_ok(e->name))
 			continue;
 
-		fprintf(f, "%c %u ", chr, e->client);
+		fprintf(f, "%c %llu ", chr, (unsigned long long)e->client);
 		for (j = 0; j < 16; j++)
 			fprintf(f, "%02x", e->addr[j]);
 		fprintf(f, " %lld %s\n", (long long)(wall + left), e->name);
@@ -391,13 +372,22 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 	char line[LABEL_MAX + 128];
 	FILE *f = fopen(path, "r");
 	int n = 0, lines = 0;
+	bool legacy = false;
 
 	init();
 
 	if (!f)
 		return -errno;
 
-	if (!fgets(line, sizeof(line), f) || strcmp(line, MAP_MAGIC "\n")) {
+	if (!fgets(line, sizeof(line), f)) {
+		fclose(f);
+		return -EINVAL;
+	}
+
+	if (!strcmp(line, MAP_MAGIC_V1 "\n")) {
+		legacy = true;
+	}
+	else if (strcmp(line, MAP_MAGIC "\n")) {
 		fclose(f);
 		return -EINVAL;
 	}
@@ -405,7 +395,7 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 	while (fgets(line, sizeof(line), f) && lines++ < 4 * DNSMAP_SAVE_MAX + 16) {
 		struct pool *p;
 		uint8_t addr[16];
-		unsigned int client;
+		uint64_t client;
 		long long expiry;
 		char *name, *end;
 		size_t nl = strlen(line);
@@ -426,9 +416,18 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 			continue;
 
 		global_pool = kc == kind_chr[k][1];
-		client = strtoul(line + 2, &end, 10);
+		client = strtoull(line + 2, &end, 10);
 		if (end == line + 2 || *end != ' ' || (global_pool && client))
 			continue;
+
+		if (legacy && client) {
+			if (client > 0xffffffffu || !dnsmap_legacy_client)
+				continue;
+
+			client = dnsmap_legacy_client((uint32_t)client);
+			if (!client)
+				continue;
+		}
 
 		pos = end + 1 - line;
 		if (strlen(line + pos) < 34 || unhex(line + pos, addr))

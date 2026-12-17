@@ -6,33 +6,33 @@
 #include <stddef.h>
 #include <time.h>
 
+#include "addr.h"
+#include "pkt.h"
 #include "tls.h"
 
 #define SNI_SLOTS	16	/* flows being reassembled at once */
 #define SNI_TIMEOUT	2	/* seconds to wait for the second segment */
 
-/* A TCP stream, client to server. Addresses are 16 bytes: IPv4 is stored
- * v4-mapped (::ffff:a.b.c.d), so IPv6 needs only a second packet parser. */
+/* A TCP stream, client to server (IPv4 addresses v4-mapped, see addr.h). */
 struct sni_key {
-	uint8_t src[16], dst[16];
+	struct cs_addr src, dst;
 	uint16_t sport, dport;
 };
 
 struct sni_hit {
-	struct sni_key key;
-	uint32_t client, server;	/* IPv4, host order (0 for other families) */
+	struct sni_key key;	/* the stream: src is the client, dst the server */
 	char name[TLS_SNI_MAX + 1];
 };
 
 /* The IP-version independent part: one TCP segment's payload of stream `k`
- * (sequence number `seq` of its first byte). sni_packet() is the IPv4
- * front end. Same return value. */
+ * (sequence number `seq` of its first byte). sni_packet() is the IP front end.
+ * Same return value. */
 int sni_segment(const struct sni_key *k, uint32_t seq, const uint8_t *pl, size_t plen,
                 time_t now, struct sni_hit *hit);
 
 /*
- * Feed one captured IPv4 packet (header included, possibly cut by the snap
- * length). Looks for a TLS ClientHello at the start of the client's stream and
+ * Feed one captured IPv4 or IPv6 packet (header included, possibly cut by the
+ * snap length; extension headers: see pkt.h). Looks for a TLS ClientHello at the start of the client's stream and
  * reassembles at most two TCP segments of it per flow. Returns 1 and fills
  * *hit when a server name was found, else 0. `now` is any seconds clock.
  */

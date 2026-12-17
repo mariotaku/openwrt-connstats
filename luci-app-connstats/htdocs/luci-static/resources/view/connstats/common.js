@@ -87,7 +87,7 @@ return baseclass.extend({
 		return (v == '?' || v == '-' || v == 'null' || v == 'undefined') ? '' : v;
 	},
 
-	/* What to show for a device: { title, ip, mac, noMac, router, name, remembered, via, viaTitle }.
+	/* What to show for a device: { title, ip, mac, noMac, bucket, bucketMac, router, name, remembered, via, viaTitle }.
 	 * d.last_name is the name the daemon last saw the device with; it is only the title when
 	 * no current name exists (remembered is then true).
 	 * Hostname and IP fall back to the DHCP lease (by MAC, then by IP) and the
@@ -103,6 +103,11 @@ return baseclass.extend({
 
 		if (!ip && lease)
 			ip = self.clean(lease.ipaddr);
+
+		/* the IPv6 bucket of an extender ("v6:<MAC>"): information only, it has no
+		 * MAC of its own to rename or to select; it follows the extender's selection */
+		rv.bucket = !!d.v6_bucket;
+		rv.bucketMac = rv.bucket ? id.replace(/^v6:/, '') : '';
 
 		rv.alias = self.clean(d.alias);
 		rv.nameSource = self.clean(d.name_source);
@@ -244,11 +249,11 @@ return baseclass.extend({
 		input.select();
 	},
 
-	/* small pencil button; nothing for a device without a MAC */
+	/* small pencil button; nothing for a device without a MAC or an IPv6 bucket */
 	renameButton: function(id, done) {
 		var self = this;
 
-		if (id.noMac || !id.mac || id.router)
+		if (id.noMac || !id.mac || id.router || id.bucket)
 			return '';
 
 		return E('button', {

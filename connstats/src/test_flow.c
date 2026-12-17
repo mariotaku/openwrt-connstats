@@ -14,6 +14,8 @@
 
 #include "connstats.h"
 #include "addr.h"
+#include "dnsmap.h"
+#include "dohlist.h"
 #include "flow.h"
 #include "flowset.h"
 #include "neigh.h"
@@ -22,7 +24,6 @@
 #include "ident.h"
 
 struct cs_config cfg;
-size_t dnsmap_mem(void) { return 0; }
 void cs_log_info(const char *fmt, ...) { (void)fmt; }
 
 static time_t now_mono = 1000;
@@ -34,21 +35,6 @@ bool cs_is_router(uint32_t ip) { return ip == 0xc0000201; }
 static uint8_t router6[16];
 bool cs_is_router6(const uint8_t ip[16]) { return !memcmp(ip, router6, 16); }
 bool cs_is_lan_if(int ifindex) { return ifindex == 2; }
-
-/* names: 198.51.100.53 and 2001:db8:53::53 are the same service */
-const char *label_lookup(uint32_t client, uint32_t ip, time_t now)
-{
-	(void)client; (void)now;
-	return ip == 0xc6336435 ? "dns.example" : NULL;
-}
-bool doh_match_addr(const uint8_t ip[16]) { (void)ip; return false; }
-const char *doh_label_addr(const uint8_t ip[16])
-{
-	struct cs_addr a;
-
-	addr_parse("2001:db8:53::53", &a);
-	return !memcmp(ip, a.b, 16) ? "dns.example" : NULL;
-}
 
 /* ---- fake neighbour tables ---------------------------------------- */
 
@@ -339,6 +325,112 @@ test_dns_bypass(void)
 	CHECK(store_main()->ndev == 0);
 }
 
+/* what nflog.c learns from a DNS answer to the device `id` */
+static void
+name_for(uint64_t id, const char *ip, const char *name)
+{
+	struct cs_addr a;
+
+	CHECK(addr_parse(ip, &a));
+	dnsmap_add(id, &a, name, cs_mono());
+}
+
+static void
+sni_for(uint64_t id, const char *ip, const char *name)
+{
+	struct cs_addr a;
+
+	CHECK(addr_parse(ip, &a));
+	dnsmap_add_sni(id, &a, name, cs_mono());
+}
+
+/* IPv6 destinations are named like IPv4 ones: by what the device looked up
+ * (over either transport: the key is the device), by the server name it sent,
+ * by the resolver table; DNS before SNI before resolver */
+static void
+test_names6(void)
+{
+	struct device *d;
+	const struct dest *e;
+
+	reset_all();
+	dnsmap_clear();
+	doh_reset(true);
+	ident_poll();
+
+	/* the device's lookup of a name (its answer carried an AAAA record) */
+	name_for(MAC(0xaa, 0x01), "2001:db8:ffff::10", "dns6.example.com");
+	fire("2001:db8:0:1::10", "2001:db8:ffff::10", 443, FLOW_NEW, 5, 6, 0);
+	d = dev(MAC(0xaa, 0x01));
+	e = d ? dest_of(d, "dns6.example.com") : NULL;
+	CHECK(e && e->conns == 1 && has_ip(e, "2001:db8:ffff::10") && d->ndest == 1);
+
+	/* the same device's flow from its IPv4 side finds the same maps; another
+	 * device does not see a per-client name, only the global one */
+	fire("192.0.2.10", "198.51.100.10", 443, FLOW_NEW, 1, 1, 0);
+	CHECK(d->ndest == 2 && dest_of(d, "198.51.100.10"));
+	name_for(MAC(0xaa, 0x01), "198.51.100.10", "dns6.example.com");
+	fire("192.0.2.10", "198.51.100.10", 443, FLOW_NEW, 1, 1, 0);
+	e = dest_of(d, "dns6.example.com");
+	CHECK(e && e->conns == 2 && e->nips == 2);
+
+	/* SNI names an address nothing looked up; DNS wins over it */
+	sni_for(MAC(0xaa, 0x01), "2001:db8:ffff::11", "tls6.example.com");
+	fire("2001:db8:0:1::10", "2001:db8:ffff::11", 443, FLOW_NEW, 1, 1, 0);
+	CHECK(dest_of(d, "tls6.example.com") && !dest_of(d, "2001:db8:ffff::11"));
+	sni_for(MAC(0xaa, 0x01), "2001:db8:ffff::10", "ignored.example.com");
+	fire("2001:db8:0:1::10", "2001:db8:ffff::10", 443, FLOW_NEW, 1, 1, 0);
+	CHECK(!dest_of(d, "ignored.example.com") && dest_of(d, "dns6.example.com")->conns == 3);
+
+	/* nothing known: the bare address */
+	fire("2001:db8:0:1::10", "2001:db8:ffff::12", 443, FLOW_NEW, 1, 1, 0);
+	CHECK(dest_of(d, "2001:db8:ffff::12"));
+}
+
+/* plain DNS or DoH to a well-known resolver over IPv6: the bypass flag with an
+ * IPv6 reason, and the resolver's name as the label */
+static void
+test_resolvers6(void)
+{
+	struct device *d;
+	struct ct_flow f;
+
+	reset_all();
+	dnsmap_clear();
+	doh_reset(true);
+	ident_poll();
+
+	fire("2001:db8:0:1::10", "2001:4860:4860::8888", 443, FLOW_NEW, 10, 10, 0);
+	d = dev(MAC(0xaa, 0x01));
+	CHECK(d && (d->bypass & BYP_DOH) && !strcmp(d->reason[2], "doh:2001:4860:4860::8888"));
+	CHECK(d && dest_of(d, "dns.google"));
+	CHECK(d && !(d->bypass & BYP_DNS));
+
+	/* port 53 over UDP to a v6 resolver: DNS bypass, named as the resolver */
+	f = flow("2001:db8:0:1::10", "2606:4700:4700::1111", 53, FLOW_NEW, 3, 3, 0);
+	f.proto = 17;
+	flow_event(&f);
+	CHECK((d->bypass & BYP_DNS) && !strcmp(d->reason[0], "dns:2606:4700:4700::1111"));
+	CHECK(dest_of(d, "one.one.one.one"));
+
+	/* 443 to an address that is no resolver: no flag */
+	reset_all();
+	fire("2001:db8:0:1::10", "2001:db8:ffff::99", 443, FLOW_NEW, 1, 1, 0);
+	d = dev(MAC(0xaa, 0x01));
+	CHECK(d && !d->bypass);
+
+	/* a configured v6 resolver counts too; without the built-in list the others do not */
+	reset_all();
+	doh_reset(false);
+	CHECK(doh_add("2001:db8:d0d::53 doh.example.com"));
+	fire("2001:db8:0:1::10", "2001:db8:d0d::53", 443, FLOW_NEW, 1, 1, 0);
+	fire("2001:db8:0:1::10", "2001:4860:4860::8888", 443, FLOW_NEW, 1, 1, 0);
+	d = dev(MAC(0xaa, 0x01));
+	CHECK(d && (d->bypass & BYP_DOH) && !strcmp(d->reason[2], "doh:2001:db8:d0d::53"));
+	CHECK(d && dest_of(d, "doh.example.com") && dest_of(d, "2001:4860:4860::8888"));
+	doh_reset(true);
+}
+
 static void
 test_mixed_row(void)
 {
@@ -349,6 +441,8 @@ test_mixed_row(void)
 	ident_poll();
 
 	/* one name, an IPv4 and an IPv6 address: one row holding both */
+	name_for(MAC(0xaa, 0x01), "198.51.100.53", "dns.example");
+	name_for(MAC(0xaa, 0x01), "2001:db8:53::53", "dns.example");
 	fire("192.0.2.10", "198.51.100.53", 443, FLOW_NEW, 1, 1, 0);
 	fire("2001:db8:0:1::10", "2001:db8:53::53", 443, FLOW_NEW, 2, 2, 0);
 
@@ -518,6 +612,8 @@ main(void)
 	test_v6_filters();
 	test_dns_bypass();
 	test_mixed_row();
+	test_names6();
+	test_resolvers6();
 	test_flowset6();
 	test_extender();
 

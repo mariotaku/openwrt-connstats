@@ -15,12 +15,48 @@ static int failures, checks;
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 static uint32_t
-ip(const char *s)
+ipu(const char *s)
 {
 	struct in_addr a;
 
 	inet_pton(AF_INET, s, &a);
 	return ntohl(a.s_addr);
+}
+
+/* addresses as the API takes them: pointers into a small ring */
+static const struct cs_addr *
+ring(void)
+{
+	static struct cs_addr r[16];
+	static int i;
+
+	return &r[i++ & 15];
+}
+
+static const struct cs_addr *
+ipn(uint32_t v)
+{
+	struct cs_addr *a = (struct cs_addr *)ring();
+
+	addr_from4(a, v);
+	return a;
+}
+
+static const struct cs_addr *
+ip(const char *s)
+{
+	return ipn(ipu(s));
+}
+
+static const struct cs_addr *
+ip6(const char *s)
+{
+	struct cs_addr *a = (struct cs_addr *)ring();
+
+	if (!addr_parse(s, a))
+		abort();
+
+	return a;
 }
 
 static size_t
@@ -151,16 +187,15 @@ test_reply(void)
 }
 
 static void
-answer(uint32_t addr, const char *name, uint32_t ttl, int rcode, time_t now)
+answer(const struct cs_addr *addr, const char *name, uint32_t ttl, int rcode, time_t now)
 {
 	uint8_t q[PTR_QUERY_MAX], r[600];
 	size_t n = next_q(now, q), rn;
-	char owner[64];
+	char owner[80];
 	struct rr rr;
 
 	CHECK(n > 0);
-	snprintf(owner, sizeof(owner), "%u.%u.%u.%u.in-addr.arpa", addr & 0xff, (addr >> 8) & 0xff,
-	         (addr >> 16) & 0xff, addr >> 24);
+	ptr_rev_name(addr, owner, sizeof(owner));
 	rr = (struct rr){ owner, 12, ttl, name ? name : "x" };
 	rn = reply(q, n, rcode, &rr, name ? 1 : 0, r);
 	CHECK(ptr_handle_reply(r, rn, now));
@@ -295,7 +330,7 @@ test_limits(void)
 	/* one query per second */
 	ptr_clear();
 	for (i = 0; i < 10; i++)
-		ptr_want(ip("192.0.2.0") + i, t);
+		ptr_want(ipn(ipu("192.0.2.0") + i), t);
 	CHECK(next_q(t, q) > 0);
 	CHECK(next_q(t, q) == 0);
 	CHECK(next_q(t + PTR_MIN_GAP, q) > 0);
@@ -315,7 +350,7 @@ test_limits(void)
 	for (i = 0; i < 2000; i++) {
 		time_t now = t + i * 2;
 
-		ptr_want(0xc6336400u + i, now);		/* 198.51.100.x and up */
+		ptr_want(ipn(0xc6336400u + i), now);		/* 198.51.100.x and up */
 		ptr_expire(now);
 		if (next_q(now, q))
 			sent++;
@@ -332,7 +367,7 @@ test_limits(void)
 	/* the cache is bounded: more wanted addresses than slots */
 	ptr_clear();
 	for (i = 0; i < PTR_CACHE_MAX + 100; i++)
-		ptr_want(0xc6336400u + i, t);
+		ptr_want(ipn(0xc6336400u + i), t);
 	{
 		size_t n = 0;
 
@@ -361,23 +396,23 @@ test_eviction(void)
 	 * not yet answered are never evicted */
 	ptr_clear();
 	for (i = 0; i < PTR_PER_DAY; i++) {
-		ptr_want(0xc6336400u + i, t + i * 2);
-		answer(0xc6336400u + i, "n.example.com", 3600 + i, 0, t + i * 2);
+		ptr_want(ipn(0xc6336400u + i), t + i * 2);
+		answer(ipn(0xc6336400u + i), "n.example.com", 3600 + i, 0, t + i * 2);
 	}
 	for (; i < PTR_CACHE_MAX; i++)
-		ptr_want(0xc6336400u + i, t + 1000);
+		ptr_want(ipn(0xc6336400u + i), t + 1000);
 	CHECK(ptr_count() == PTR_PER_DAY);
 
 	ptr_want(ip("203.0.113.77"), t + 1001);		/* evicts the first answer */
 	CHECK(ptr_count() == PTR_PER_DAY - 1);
-	CHECK(ptr_lookup(0xc6336400u, t + 1001) == NULL);
-	CHECK(ptr_lookup(0xc6336400u + 1, t + 1001) != NULL);
+	CHECK(ptr_lookup(ipn(0xc6336400u), t + 1001) == NULL);
+	CHECK(ptr_lookup(ipn(0xc6336400u + 1), t + 1001) != NULL);
 	CHECK(ptr_busy());
 
 	/* everything busy: a new request is dropped, nothing breaks */
 	ptr_clear();
 	for (i = 0; i < PTR_CACHE_MAX + 5; i++)
-		ptr_want(0xc6336400u + i, t);
+		ptr_want(ipn(0xc6336400u + i), t);
 	ptr_want(ip("203.0.113.78"), t);
 	CHECK(ptr_count() == 0);
 	ptr_clear();
@@ -441,6 +476,127 @@ test_garbage(void)
 	ptr_clear();
 }
 
+/* IPv6: the ip6.arpa name, the query, the reply, the cache; v4 and v6 never mix */
+static void
+test_v6(void)
+{
+	uint8_t q[PTR_QUERY_MAX], r[600], q2[PTR_QUERY_MAX];
+	static struct dns_ptr_result res;
+	char name[80];
+	time_t t = 90000;
+	const char *want = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
+	const char *want2 = "f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0.f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0.ip6.arpa";
+	size_t n, rn, i;
+	struct rr rr;
+
+	/* the name: 32 nibbles, least significant first */
+	ptr_rev_name(ip6("2001:db8::1"), name, sizeof(name));
+	CHECK(!strcmp(name, want));
+	ptr_rev_name(ip6("0123:4567:89ab:cdef:0123:4567:89ab:cdef"), name, sizeof(name));
+	CHECK(!strcmp(name, want2));
+	ptr_rev_name(ip("192.0.2.10"), name, sizeof(name));
+	CHECK(!strcmp(name, "10.2.0.192.in-addr.arpa"));
+	name[0] = 'x';
+	ptr_rev_name(ip6("2001:db8::1"), name, 72);	/* too small: empty, no overflow */
+	CHECK(name[0] == 0);
+
+	/* the query fits PTR_QUERY_MAX and parses as a question for that name */
+	n = ptr_build_query(ip6("2001:db8::1"), 0x4321, q, sizeof(q));
+	CHECK(n == 12 + 32 * 2 + 4 + 5 + 1 + 4);
+	CHECK(n <= PTR_QUERY_MAX && q[0] == 0x43 && q[1] == 0x21 && q[5] == 1);
+	CHECK(ptr_build_query(ip6("2001:db8::1"), 1, q2, 80) == 0);
+	CHECK(dns_parse_ptr(q, n, &res) == -1);		/* a query, not a reply */
+
+	/* a PTR answer */
+	rr = (struct rr){ want, 12, 3600, "Host6.Example.com" };
+	rn = reply(q, n, 0, &rr, 1, r);
+	CHECK(dns_parse_ptr(r, rn, &res) == 1 && !strcmp(res.qname, want) && !strcmp(res.name, "host6.example.com"));
+
+	for (i = 0; i <= rn; i++)
+		dns_parse_ptr(r, i, &res);
+
+	/* through the cache */
+	ptr_clear();
+	ptr_want(ip6("2001:db8::1"), t);
+	ptr_want(ip6("2001:db8::1"), t);			/* once */
+	CHECK(ptr_busy() && ptr_lookup(ip6("2001:db8::1"), t) == NULL);
+	n = next_q(t, q);
+	CHECK(n > 0 && next_q(t, q2) == 0);
+	rr = (struct rr){ want, 12, 3600, "Host6.Example.com" };
+	rn = reply(q, n, 0, &rr, 1, r);
+	CHECK(ptr_handle_reply(r, rn, t));
+	CHECK(!strcmp(ptr_lookup(ip6("2001:db8::1"), t), "host6.example.com"));
+	CHECK(ptr_lookup(ip6("2001:db8::2"), t) == NULL);
+	CHECK(ptr_lookup(ip("192.0.2.10"), t) == NULL);
+	CHECK(ptr_count() == 1 && !ptr_busy());
+
+	/* a v4 and a v6 address are different cache keys */
+	ptr_want(ip("192.0.2.10"), t + 2);
+	n = next_q(t + 2, q);
+	CHECK(n > 0);
+	rr = (struct rr){ "10.2.0.192.in-addr.arpa", 12, 600, "v4.example.com" };
+	rn = reply(q, n, 0, &rr, 1, r);
+	CHECK(ptr_handle_reply(r, rn, t + 2));
+	CHECK(!strcmp(ptr_lookup(ip("192.0.2.10"), t + 2), "v4.example.com"));
+	CHECK(!strcmp(ptr_lookup(ip6("2001:db8::1"), t + 2), "host6.example.com"));
+
+	/* NXDOMAIN is cached as negative, another nibble is another address */
+	ptr_want(ip6("2001:db8::10"), t + 4);
+	answer(ip6("2001:db8::10"), NULL, 0, 3, t + 4);
+	CHECK(ptr_lookup(ip6("2001:db8::10"), t + 4) == NULL && !ptr_busy());
+
+	/* an answer for the address next to the one asked about is not ours */
+	ptr_want(ip6("2001:db8::20"), t + 6);
+	n = next_q(t + 6, q);
+	{
+		size_t n2 = ptr_build_query(ip6("2001:db8::21"), (q[0] << 8) | q[1], q2, sizeof(q2));
+
+		rr = (struct rr){ "1.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+		                  12, 600, "other.example.com" };
+		rn = reply(q2, n2, 0, &rr, 1, r);
+		CHECK(!ptr_handle_reply(r, rn, t + 6));
+	}
+
+	/* an ip6.arpa question that is malformed (short, bad digit, wrong zone) is not ours */
+	{
+		static const char *bad[] = {
+			"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.ip6.arpa",
+			"g.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+			"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.int",
+			"11.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+		};
+		size_t k;
+
+		for (k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+			uint8_t bq[300];
+			size_t bn = 12, ii = 0;
+			const char *nm = bad[k];
+
+			memset(bq, 0, 12);
+			bq[5] = 1;
+			while (nm[ii]) {
+				size_t l = strcspn(nm + ii, ".");
+
+				bq[bn++] = l;
+				memcpy(bq + bn, nm + ii, l);
+				bn += l;
+				ii += l + (nm[ii + l] == '.');
+			}
+			bq[bn++] = 0; bq[bn++] = 0; bq[bn++] = 12; bq[bn++] = 0; bq[bn++] = 1;
+			rr = (struct rr){ nm, 12, 600, "bad.example.com" };
+			rn = reply(bq, bn, 0, &rr, 1, r);
+			CHECK(!ptr_handle_reply(r, rn, t + 6));
+		}
+	}
+
+	/* the budget and the cache are shared by both families */
+	ptr_clear();
+	CHECK(ptr_budget_left(t) == PTR_PER_DAY);
+	ptr_want(ip6("2001:db8::30"), t);
+	CHECK(next_q(t, q) > 0 && ptr_budget_left(t) == PTR_PER_DAY - 1);
+	ptr_clear();
+}
+
 int main(void)
 {
 	test_query();
@@ -450,6 +606,7 @@ int main(void)
 	test_limits();
 	test_eviction();
 	test_garbage();
+	test_v6();
 
 	printf("test_ptr: %d checks, %d failures\n", checks, failures);
 	return failures != 0;

@@ -12,7 +12,8 @@
  * extra entries. */
 void doh_reset(bool builtin);
 
-/* Add a resolver from "<IPv4>" or "<IPv4> <name>" (blank separated; the name
+/* Add a resolver from "<IP>" or "<IP> <name>", an IPv4 or IPv6 address (blank
+ * separated; the name
  * is what rows to that address are labelled with). An invalid address (or a
  * full list) is ignored and logged at info level; false is returned then. An
  * invalid name is dropped and logged, the address is kept. */
@@ -25,8 +26,8 @@ bool doh_match(uint32_t ip);
  * the list or has no name; the pointer stays valid until doh_reset() */
 const char *doh_label(uint32_t ip);
 
-/* The same for a 16 byte address (IPv4 as ::ffff:a.b.c.d); the table is kept
- * in this form so IPv6 resolvers can join it later. */
+/* The same for a 16 byte address (IPv4 as ::ffff:a.b.c.d): the table holds
+ * IPv4 and IPv6 resolvers alike. */
 bool doh_match_addr(const uint8_t ip[16]);
 const char *doh_label_addr(const uint8_t ip[16]);
 

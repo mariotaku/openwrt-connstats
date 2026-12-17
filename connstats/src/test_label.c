@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 
 #include "connstats.h"
+#include "addr.h"
 #include "dnsmap.h"
 #include "dohlist.h"
 #include "label.h"
@@ -33,6 +34,36 @@ ip(const char *s)
 	inet_pton(AF_INET, s, &a);
 	return ntohl(a.s_addr);
 }
+
+/* the old IPv4 view of the API: a client is "the device that has this address" */
+static uint64_t cid(uint32_t c) { return ID_IPFLAG | c; }
+
+static struct cs_addr
+a4(uint32_t v)
+{
+	struct cs_addr a;
+
+	addr_from4(&a, v);
+	return a;
+}
+
+static struct cs_addr
+a6(const char *s)
+{
+	struct cs_addr a;
+
+	if (!addr_parse(s, &a))
+		abort();
+
+	return a;
+}
+
+static void add4(uint32_t c, uint32_t x, const char *n, time_t t) { struct cs_addr a = a4(x); dnsmap_add(cid(c), &a, n, t); }
+static void sni4(uint32_t c, uint32_t x, const char *n, time_t t) { struct cs_addr a = a4(x); dnsmap_add_sni(cid(c), &a, n, t); }
+static const char *lookup4(uint32_t c, uint32_t x, time_t t) { struct cs_addr a = a4(x); return dnsmap_lookup(cid(c), &a, t); }
+static const char *lookup_sni4(uint32_t c, uint32_t x, time_t t) { struct cs_addr a = a4(x); return dnsmap_lookup_sni(cid(c), &a, t); }
+static const char *label4(uint32_t c, uint32_t x, time_t t) { struct cs_addr a = a4(x); return label_lookup(cid(c), &a, t); }
+static int relabel4(uint32_t c, uint32_t x, const char *n) { struct cs_addr a = a4(x); return store_relabel_ip(cid(c), &a, n); }
 
 #define A ip("10.0.0.2")
 #define B ip("10.0.0.3")
@@ -59,37 +90,37 @@ test_priority(void)
 	doh_reset(true);
 
 	/* nothing known */
-	CHECK(label_lookup(A, X, now) == NULL);
+	CHECK(label4(A, X, now) == NULL);
 
 	/* 3: resolver table */
-	CHECK(!strcmp(label_lookup(A, ip("8.8.8.8"), now), "dns.google"));
+	CHECK(!strcmp(label4(A, ip("8.8.8.8"), now), "dns.google"));
 
 	/* 2: SNI beats the resolver name */
-	dnsmap_add_sni4(A, ip("8.8.8.8"), "sni.example.com", now);
-	CHECK(!strcmp(label_lookup(A, ip("8.8.8.8"), now), "sni.example.com"));
+	sni4(A, ip("8.8.8.8"), "sni.example.com", now);
+	CHECK(!strcmp(label4(A, ip("8.8.8.8"), now), "sni.example.com"));
 
 	/* 1: DNS beats SNI */
-	dnsmap_add4(A, ip("8.8.8.8"), "dns.example.com", now);
-	CHECK(!strcmp(label_lookup(A, ip("8.8.8.8"), now), "dns.example.com"));
+	add4(A, ip("8.8.8.8"), "dns.example.com", now);
+	CHECK(!strcmp(label4(A, ip("8.8.8.8"), now), "dns.example.com"));
 
 	/* another device: its own DNS map is empty, the global one has the name */
-	CHECK(!strcmp(label_lookup(B, ip("8.8.8.8"), now), "dns.example.com"));
+	CHECK(!strcmp(label4(B, ip("8.8.8.8"), now), "dns.example.com"));
 
 	/* SNI alone: own map, then global (weaker than DNS, same shape) */
-	dnsmap_add_sni4(A, X, "tls.example.com", now);
-	CHECK(!strcmp(label_lookup(A, X, now), "tls.example.com"));
-	CHECK(!strcmp(label_lookup(B, X, now), "tls.example.com"));
-	dnsmap_add_sni4(B, X, "other.example.com", now);
-	CHECK(!strcmp(label_lookup(B, X, now), "other.example.com"));
-	CHECK(!strcmp(label_lookup(A, X, now), "tls.example.com"));
+	sni4(A, X, "tls.example.com", now);
+	CHECK(!strcmp(label4(A, X, now), "tls.example.com"));
+	CHECK(!strcmp(label4(B, X, now), "tls.example.com"));
+	sni4(B, X, "other.example.com", now);
+	CHECK(!strcmp(label4(B, X, now), "other.example.com"));
+	CHECK(!strcmp(label4(A, X, now), "tls.example.com"));
 
 	/* DNS and SNI are separate maps */
 	CHECK(dnsmap_count_sni() == 3 && dnsmap_count_client() == 1);
-	CHECK(dnsmap_lookup4(A, X, now) == NULL);
+	CHECK(lookup4(A, X, now) == NULL);
 
 	/* age: both expire after DNSMAP_MAX_AGE */
-	CHECK(label_lookup(A, X, now + DNSMAP_MAX_AGE + 1) == NULL);
-	CHECK(!strcmp(label_lookup(A, ip("8.8.4.4"), now + DNSMAP_MAX_AGE + 1), "dns.google"));
+	CHECK(label4(A, X, now + DNSMAP_MAX_AGE + 1) == NULL);
+	CHECK(!strcmp(label4(A, ip("8.8.4.4"), now + DNSMAP_MAX_AGE + 1), "dns.google"));
 
 	/* a reverse name is never a label: nothing in label_lookup reads ptr.c */
 	dnsmap_clear();
@@ -107,41 +138,41 @@ test_relabel(void)
 	doh_reset(true);
 	store_reset(t, true, 0);
 
-	d = store_get(t, 0x020000000001ULL, A, now, NULL);
+	d = store_get(t, cid(A), A, now, NULL);
 
 	/* a row created bare, then the SNI arrives: renamed at once */
 	store_account(d, "192.0.2.10", 6, 443, X, 1, 0, 0, now);
 	CHECK(find_dest(d, "192.0.2.10"));
-	dnsmap_add_sni4(A, X, "tls.example.com", now);
-	CHECK(store_relabel_ip(A, X, label_lookup(A, X, now)) == 1);
+	sni4(A, X, "tls.example.com", now);
+	CHECK(relabel4(A, X, label4(A, X, now)) == 1);
 	e = find_dest(d, "tls.example.com");
 	CHECK(e && e->conns == 1 && !find_dest(d, "192.0.2.10"));
 
 	/* a row with a DNS name is not touched by a later SNI: priority 1 */
 	store_account(d, "dns.example.com", 6, 443, ip("192.0.2.11"), 1, 0, 0, now);
-	dnsmap_add4(A, ip("192.0.2.11"), "dns.example.com", now);
-	dnsmap_add_sni4(A, ip("192.0.2.11"), "tls2.example.com", now);
-	CHECK(store_relabel_ip(A, ip("192.0.2.11"), label_lookup(A, ip("192.0.2.11"), now)) == 0);
+	add4(A, ip("192.0.2.11"), "dns.example.com", now);
+	sni4(A, ip("192.0.2.11"), "tls2.example.com", now);
+	CHECK(relabel4(A, ip("192.0.2.11"), label4(A, ip("192.0.2.11"), now)) == 0);
 	CHECK(find_dest(d, "dns.example.com") && !find_dest(d, "tls2.example.com"));
 
 	store_reset(t, true, 0);
 }
 
 static const char *
-lookup_cb(uint32_t client, uint32_t rip, void *ctx)
+lookup_cb(uint64_t client, const struct cs_addr *rip, void *ctx)
 {
 	(void)ctx;
 	return label_lookup(client, rip, 100);
 }
 
 static int hooked;
-static uint32_t hooked_ip;
+static struct cs_addr hooked_ip;
 
 static void
-hook(uint32_t rip)
+hook(const struct cs_addr *rip)
 {
 	hooked++;
-	hooked_ip = rip;
+	hooked_ip = *rip;
 }
 
 static void
@@ -156,14 +187,14 @@ test_sweep(void)
 	doh_reset(true);
 	store_reset(t, true, 0);
 
-	d = store_get(t, 0x020000000001ULL, A, now, NULL);
+	d = store_get(t, cid(A), A, now, NULL);
 	store_account(d, "8.8.8.8", 17, 53, ip("8.8.8.8"), 2, 10, 20, now);
 	store_account(d, "dns.google", 17, 53, ip("8.8.4.4"), 1, 5, 5, now);
 	store_account(d, "192.0.2.20", 6, 443, ip("192.0.2.20"), 1, 7, 7, now);
 	store_account(d, "192.0.2.21", 6, 443, ip("192.0.2.21"), 1, 7, 7, now);
-	dnsmap_add_sni4(A, ip("192.0.2.20"), "tls.example.com", now);
-	dnsmap_add4(A, ip("192.0.2.21"), "named.example.com", now);
-	dnsmap_add_sni4(A, ip("192.0.2.21"), "ignored.example.com", now);
+	sni4(A, ip("192.0.2.20"), "tls.example.com", now);
+	add4(A, ip("192.0.2.21"), "named.example.com", now);
+	sni4(A, ip("192.0.2.21"), "ignored.example.com", now);
 
 	CHECK(store_relabel_sweep(t, lookup_cb, NULL) == 3);
 	CHECK(!find_dest(d, "8.8.8.8"));
@@ -173,7 +204,7 @@ test_sweep(void)
 	CHECK(find_dest(d, "named.example.com") && !find_dest(d, "ignored.example.com"));
 
 	/* a row created now for an address with a resolver name never goes bare */
-	store_account(d, label_lookup(A, ip("1.1.1.1"), now), 6, 443, ip("1.1.1.1"), 1, 1, 1, now);
+	store_account(d, label4(A, ip("1.1.1.1"), now), 6, 443, ip("1.1.1.1"), 1, 1, 1, now);
 	CHECK(find_dest(d, "one.one.one.one"));
 
 	/* still-bare rows are offered to the hook, once per sweep */
@@ -181,7 +212,7 @@ test_sweep(void)
 	store_bare_hook = hook;
 	hooked = 0;
 	store_relabel_sweep(t, lookup_cb, NULL);
-	CHECK(hooked == 1 && hooked_ip == ip("192.0.2.99"));
+	{ struct cs_addr x = a4(ip("192.0.2.99")); CHECK(hooked == 1 && addr_eq(&hooked_ip, &x)); }
 	store_bare_hook = NULL;
 
 	store_reset(t, true, 0);
@@ -202,10 +233,10 @@ test_persist(void)
 	close(fd);
 	dnsmap_clear();
 
-	dnsmap_add4(A, X, "dns.example.com", mono - 100);
-	dnsmap_add4(B, X, "dns2.example.com", mono - 200);
-	dnsmap_add_sni4(A, ip("192.0.2.11"), "tls.example.com", mono - 300);
-	dnsmap_add_sni4(B, ip("192.0.2.12"), "old.example.com", mono - DNSMAP_MAX_AGE + 60);
+	add4(A, X, "dns.example.com", mono - 100);
+	add4(B, X, "dns2.example.com", mono - 200);
+	sni4(A, ip("192.0.2.11"), "tls.example.com", mono - 300);
+	sni4(B, ip("192.0.2.12"), "old.example.com", mono - DNSMAP_MAX_AGE + 60);
 
 	n = dnsmap_save(path, mono, wall);
 	CHECK(n == 7);			/* 2 + 2 client, 1 + 2 global: both lookups of X share a global slot */
@@ -223,24 +254,24 @@ test_persist(void)
 		CHECK(n == 7);
 		CHECK(dnsmap_count_client() == c && dnsmap_count_global() == g);
 		CHECK(dnsmap_count_sni() == s && dnsmap_count_sni_global() == sg);
-		CHECK(!strcmp(dnsmap_lookup4(A, X, 20), "dns.example.com"));
-		CHECK(!strcmp(dnsmap_lookup4(B, X, 20), "dns2.example.com"));
-		CHECK(!strcmp(dnsmap_lookup_sni4(A, ip("192.0.2.11"), 20), "tls.example.com"));
-		CHECK(!strcmp(dnsmap_lookup_sni4(B, ip("192.0.2.12"), 20), "old.example.com"));
+		CHECK(!strcmp(lookup4(A, X, 20), "dns.example.com"));
+		CHECK(!strcmp(lookup4(B, X, 20), "dns2.example.com"));
+		CHECK(!strcmp(lookup_sni4(A, ip("192.0.2.11"), 20), "tls.example.com"));
+		CHECK(!strcmp(lookup_sni4(B, ip("192.0.2.12"), 20), "old.example.com"));
 
 		/* absolute expiry survived the clock change: the same instant */
-		CHECK(dnsmap_lookup_sni4(B, ip("192.0.2.12"), 20 + 29) != NULL);
-		CHECK(dnsmap_lookup_sni4(B, ip("192.0.2.12"), 20 + 31) == NULL);
-		CHECK(dnsmap_lookup4(A, X, 20 + DNSMAP_MAX_AGE - 140) != NULL);
-		CHECK(dnsmap_lookup4(A, X, 20 + DNSMAP_MAX_AGE - 120) == NULL);
+		CHECK(lookup_sni4(B, ip("192.0.2.12"), 20 + 29) != NULL);
+		CHECK(lookup_sni4(B, ip("192.0.2.12"), 20 + 31) == NULL);
+		CHECK(lookup4(A, X, 20 + DNSMAP_MAX_AGE - 140) != NULL);
+		CHECK(lookup4(A, X, 20 + DNSMAP_MAX_AGE - 120) == NULL);
 	}
 
 	/* load much later: expired entries dropped */
 	dnsmap_clear();
 	n = dnsmap_load(path, 20, wall + DNSMAP_MAX_AGE - 150);
 	CHECK(n > 0 && n < 7);
-	CHECK(dnsmap_lookup_sni4(B, ip("192.0.2.12"), 20) == NULL);
-	CHECK(dnsmap_lookup4(A, X, 20) != NULL);
+	CHECK(lookup_sni4(B, ip("192.0.2.12"), 20) == NULL);
+	CHECK(lookup4(A, X, 20) != NULL);
 	dnsmap_clear();
 	CHECK(dnsmap_load(path, 20, wall + 2 * DNSMAP_MAX_AGE) == 0);
 	CHECK(dnsmap_count_global() == 0);
@@ -248,36 +279,36 @@ test_persist(void)
 	/* LRU order survives: the most recent entry is evicted last */
 	dnsmap_clear();
 	for (i = 0; i < DNSMAP_MAX_ENTRIES; i++)
-		dnsmap_add4(A, 0xc0000200u + 0x10000 * 0 + i, "n.example.com", mono + i);
+		add4(A, 0xc0000200u + 0x10000 * 0 + i, "n.example.com", mono + i);
 	n = dnsmap_save(path, mono + DNSMAP_MAX_ENTRIES, wall);
 	CHECK(n == 2 * DNSMAP_SAVE_MAX);	/* bounded: the newest of each table */
 	dnsmap_clear();
 	CHECK(dnsmap_load(path, mono, wall) == 2 * DNSMAP_SAVE_MAX);
 	CHECK(dnsmap_count_client() == DNSMAP_SAVE_MAX);
-	CHECK(dnsmap_lookup4(A, 0xc0000200u + DNSMAP_MAX_ENTRIES - 1, mono + DNSMAP_MAX_ENTRIES) != NULL);
-	CHECK(dnsmap_lookup4(A, 0xc0000200u, mono + DNSMAP_MAX_ENTRIES) == NULL);
+	CHECK(lookup4(A, 0xc0000200u + DNSMAP_MAX_ENTRIES - 1, mono + DNSMAP_MAX_ENTRIES) != NULL);
+	CHECK(lookup4(A, 0xc0000200u, mono + DNSMAP_MAX_ENTRIES) == NULL);
 
 	/* missing file */
 	CHECK(dnsmap_load("/nonexistent/test_label", mono, wall) == -ENOENT);
 
 	/* damaged files: dropped lines, no crash, nothing absurd */
 	f = fopen(path, "w");
-	fputs("connstats-dnsmap 1\n", f);
-	fputs("D 167772162 00000000000000000000ffffc000020a 1800000100 good.example.com\n", f);
-	fputs("D 167772162 00000000000000000000ffffc000020b 1800000100 \n", f);			/* no name */
-	fputs("D 167772162 zz000000000000000000ffffc000020c 1800000100 bad.example.com\n", f);	/* hex */
-	fputs("D 167772162 00000000000000000000ffffc000020d 17 expired.example.com\n", f);
-	fputs("d 167772162 00000000000000000000ffffc000020e 1800000100 client-in-global.example.com\n", f);
+	fputs("connstats-dnsmap 2\n", f);
+	fputs("D 281475144482818 00000000000000000000ffffc000020a 1800000100 good.example.com\n", f);
+	fputs("D 281475144482818 00000000000000000000ffffc000020b 1800000100 \n", f);			/* no name */
+	fputs("D 281475144482818 zz000000000000000000ffffc000020c 1800000100 bad.example.com\n", f);	/* hex */
+	fputs("D 281475144482818 00000000000000000000ffffc000020d 17 expired.example.com\n", f);
+	fputs("d 281475144482818 00000000000000000000ffffc000020e 1800000100 client-in-global.example.com\n", f);
 	fputs("X 0 00000000000000000000ffffc000020f 1800000100 kind.example.com\n", f);
-	fputs("D 167772162 00000000000000000000ffffc0000210 99999999999 forever.example.com\n", f);
-	fputs("D 167772162 00000000000000000000ffffc0000211 1800000100 tab\tname\n", f);
-	fputs("D 167772162 00000000000000000000ffffc0000212 1800000100 nonl.example.com", f);	/* cut */
+	fputs("D 281475144482818 00000000000000000000ffffc0000210 99999999999 forever.example.com\n", f);
+	fputs("D 281475144482818 00000000000000000000ffffc0000211 1800000100 tab\tname\n", f);
+	fputs("D 281475144482818 00000000000000000000ffffc0000212 1800000100 nonl.example.com", f);	/* cut */
 	fclose(f);
 	dnsmap_clear();
 	CHECK(dnsmap_load(path, mono, wall) == 2);
-	CHECK(dnsmap_lookup4(ip("10.0.0.2"), ip("192.0.2.10"), mono) != NULL);
-	CHECK(dnsmap_lookup4(ip("10.0.0.2"), ip("192.0.2.16"), mono) != NULL);
-	CHECK(dnsmap_lookup4(ip("10.0.0.2"), ip("192.0.2.16"), mono + DNSMAP_MAX_AGE + 1) == NULL);
+	CHECK(lookup4(ip("10.0.0.2"), ip("192.0.2.10"), mono) != NULL);
+	CHECK(lookup4(ip("10.0.0.2"), ip("192.0.2.16"), mono) != NULL);
+	CHECK(lookup4(ip("10.0.0.2"), ip("192.0.2.16"), mono + DNSMAP_MAX_AGE + 1) == NULL);
 
 	/* wrong header, empty file, binary junk, long lines */
 	f = fopen(path, "w");
@@ -299,9 +330,9 @@ test_persist(void)
 
 	/* names with blanks or control characters are never written */
 	dnsmap_clear();
-	dnsmap_add4(A, X, "has space", mono);
-	dnsmap_add4(A, ip("192.0.2.2"), "ctl\x01x", mono);
-	dnsmap_add4(A, ip("192.0.2.3"), "ok.example.com", mono);
+	add4(A, X, "has space", mono);
+	add4(A, ip("192.0.2.2"), "ctl\x01x", mono);
+	add4(A, ip("192.0.2.3"), "ok.example.com", mono);
 	CHECK(dnsmap_save(path, mono, wall) == 2);
 	f = fopen(path, "r");
 	fgets(line, sizeof(line), f);
@@ -315,12 +346,127 @@ test_persist(void)
 	dnsmap_clear();
 }
 
+static uint64_t
+legacy_map(uint32_t c)
+{
+	return c == ip("10.0.0.2") ? 0x020000000001ULL : 0;	/* the other one is not known */
+}
+
+/* IPv6: the same maps, keyed by device identity: a lookup over either
+ * transport names the flows of either family */
+static void
+test_v6(void)
+{
+	struct table *t = store_main();
+	struct device *d;
+	const struct dest *e;
+	time_t now = 100, mono = 50000, wall = 1800000000;
+	const uint64_t DEV = 0x020000000001ULL, OTHER = 0x020000000002ULL;
+	struct cs_addr x6 = a6("2001:db8::10"), y6 = a6("2001:db8::11"), w6 = a6("2001:db8::12"), g6 = a6("2001:4860:4860::8888");
+	struct cs_addr c1 = a6("2606:4700:4700::1111"), q9 = a6("2620:fe::fe"), x4 = a4(X);
+	char path[256];
+	FILE *f;
+	int fd;
+
+	dnsmap_clear();
+	doh_reset(true);
+	store_reset(t, true, 0);
+
+	/* resolver table: v6 names */
+	CHECK(!strcmp(label_lookup(DEV, &g6, now), "dns.google"));
+	CHECK(!strcmp(label_lookup(DEV, &c1, now), "one.one.one.one"));
+	CHECK(!strcmp(label_lookup(DEV, &q9, now), "dns.quad9.net"));
+	CHECK(label_lookup(DEV, &x6, now) == NULL);
+
+	/* 2: SNI; 1: DNS (an AAAA answer) */
+	dnsmap_add_sni(DEV, &g6, "sni6.example.com", now);
+	CHECK(!strcmp(label_lookup(DEV, &g6, now), "sni6.example.com"));
+	dnsmap_add(DEV, &g6, "dns6.example.com", now);
+	CHECK(!strcmp(label_lookup(DEV, &g6, now), "dns6.example.com"));
+
+	/* other device: the global name */
+	CHECK(!strcmp(label_lookup(OTHER, &g6, now), "dns6.example.com"));
+
+	/* a name for the v4 address does not name a v6 one and vice versa */
+	dnsmap_add(DEV, &x4, "v4only.example.com", now);
+	CHECK(label_lookup(DEV, &x6, now) == NULL);
+	dnsmap_add(DEV, &x6, "v6only.example.com", now);
+	CHECK(!strcmp(label_lookup(DEV, &x4, now), "v4only.example.com"));
+	CHECK(!strcmp(label_lookup(DEV, &x6, now), "v6only.example.com"));
+
+	/* the device is the key, not the address: unknown client 0 goes global only */
+	dnsmap_add(0, &y6, "global.example.com", now);
+	CHECK(!strcmp(label_lookup(DEV, &y6, now), "global.example.com"));
+	CHECK(dnsmap_count_client() == 3 && dnsmap_count_global() == 4);
+
+	/* a bare v6 row is renamed at once, merged into an existing named row */
+	d = store_get(t, DEV, A, now, NULL);
+	store_account_addr(d, "2001:db8::10", 6, 443, &x6, 1, 10, 20, now);
+	store_account_addr(d, "v6only.example.com", 6, 443, &y6, 1, 1, 1, now);
+	CHECK(find_dest(d, "2001:db8::10"));
+	CHECK(store_relabel_ip(OTHER, &x6, "wrong.example.com") == 0);
+	CHECK(store_relabel_ip(DEV, &x6, "v6only.example.com") == 1);
+	e = find_dest(d, "v6only.example.com");
+	CHECK(e && e->conns == 2 && e->bytes_out == 11 && !find_dest(d, "2001:db8::10"));
+
+	/* the sweep names v6 rows from the maps and offers the rest to the hook */
+	dnsmap_add(0, &w6, "global2.example.com", now);
+	store_account_addr(d, "2001:db8::12", 6, 80, &w6, 1, 3, 3, now);
+	{ struct cs_addr z9 = a6("2001:db8::99"); store_account_addr(d, "2001:db8::99", 6, 80, &z9, 1, 3, 3, now); }
+	store_bare_hook = hook;
+	hooked = 0;
+	CHECK(store_relabel_sweep(t, lookup_cb, NULL) == 1);
+	CHECK(find_dest(d, "global2.example.com") && !find_dest(d, "2001:db8::12"));
+	{ struct cs_addr z = a6("2001:db8::99"); CHECK(hooked == 1 && addr_eq(&hooked_ip, &z)); }
+	store_bare_hook = NULL;
+
+	/* IPv6 entries survive save and load, with a 64-bit client */
+	snprintf(path, sizeof(path), "%s/test_label6_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	fd = mkstemp(path);
+	close(fd);
+	CHECK(dnsmap_save(path, mono, wall) > 0);
+	dnsmap_clear();
+	CHECK(dnsmap_load(path, mono, wall) > 0);
+	CHECK(!strcmp(dnsmap_lookup(DEV, &x6, mono), "v6only.example.com"));
+	CHECK(!strcmp(dnsmap_lookup(DEV, &x4, mono), "v4only.example.com"));
+	CHECK(!strcmp(dnsmap_lookup(OTHER, &y6, mono), "global.example.com"));
+
+	/* a file of the previous format: per-client entries are re-keyed through
+	 * the hook, or dropped without one; global ones stay */
+	f = fopen(path, "w");
+	fputs("connstats-dnsmap 1\n", f);
+	fputs("D 167772162 00000000000000000000ffffc000020a 1800000100 old.example.com\n", f);
+	fputs("D 167772163 00000000000000000000ffffc000020b 1800000100 unknown.example.com\n", f);
+	fputs("d 0 00000000000000000000ffffc000020c 1800000100 oldglobal.example.com\n", f);
+	fclose(f);
+	dnsmap_clear();
+	dnsmap_legacy_client = legacy_map;
+	CHECK(dnsmap_load(path, mono, wall) == 2);
+	{
+		struct cs_addr o = a4(ip("192.0.2.10")), u = a4(ip("192.0.2.11")), g = a4(ip("192.0.2.12"));
+
+		CHECK(!strcmp(dnsmap_lookup(DEV, &o, mono), "old.example.com"));
+		CHECK(dnsmap_lookup(OTHER, &o, mono) == NULL);
+		CHECK(dnsmap_lookup(DEV, &u, mono) == NULL);
+		CHECK(!strcmp(dnsmap_lookup(OTHER, &g, mono), "oldglobal.example.com"));
+	}
+	dnsmap_clear();
+	dnsmap_legacy_client = NULL;
+	CHECK(dnsmap_load(path, mono, wall) == 1);
+	CHECK(dnsmap_count_client() == 0 && dnsmap_count_global() == 1);
+
+	unlink(path);
+	dnsmap_clear();
+	store_reset(t, true, 0);
+}
+
 int main(void)
 {
 	test_priority();
 	test_relabel();
 	test_sweep();
 	test_persist();
+	test_v6();
 
 	printf("test_label: %d checks, %d failures\n", checks, failures);
 	return failures != 0;

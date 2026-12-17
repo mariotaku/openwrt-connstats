@@ -251,9 +251,27 @@ static struct dest *find_row(struct device *d, const char *label, uint8_t proto,
 	return NULL;
 }
 
-static const char *sweep_names(uint32_t client, uint32_t rip, void *ctx)
+/* the tests' devices: id 0x0200000000nn has the address 10.0.0.nn */
+static uint32_t cip(uint64_t client) { return 0x0a000000 | (client & 0xff); }
+
+static int relabel4(uint32_t client_ip, uint32_t rip, const char *name)
 {
+	struct cs_addr a;
+
+	addr_from4(&a, rip);
+	return store_relabel_ip(0x020000000000ULL | (client_ip & 0xff), &a, name);
+}
+
+static const char *sweep_names(uint64_t client_id, const struct cs_addr *ra, void *ctx)
+{
+	uint32_t client = cip(client_id), rip;
+
 	(void)ctx;
+
+	if (!addr_is4(ra))
+		return NULL;
+
+	rip = addr_v4(ra);
 
 	if (client == 0x0a000005 && rip == RIP(1, 2, 3, 4))
 		return "four.example";
@@ -293,14 +311,14 @@ static void test_relabel(void)
 	CHECK(store_bare_index_count() == 3);	/* (d,1.2.3.4) (d,5.6.7.8) (d2,1.2.3.4) */
 
 	/* nothing indexed for this address: no change */
-	CHECK(store_relabel_ip(0x0a000005, RIP(8, 8, 8, 8), "x.example") == 0);
+	CHECK(relabel4(0x0a000005, RIP(8, 8, 8, 8), "x.example") == 0);
 
 	/* the answer is for another client than the row owner: no change */
-	CHECK(store_relabel_ip(0x0a0000ff, RIP(1, 2, 3, 4), "x.example") == 0);
+	CHECK(relabel4(0x0a0000ff, RIP(1, 2, 3, 4), "x.example") == 0);
 	CHECK(count_label(d, "1.2.3.4") == 3 && store_bare_index_count() == 3);
 
 	/* rename without an existing named row */
-	CHECK(store_relabel_ip(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 3);
+	CHECK(relabel4(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 3);
 	CHECK(count_label(d, "1.2.3.4") == 0 && count_label(d, "four.example") == 3);
 	CHECK(d->ndest == 4);
 	CHECK(count_label(d2, "1.2.3.4") == 1);		/* the other client's row is untouched */
@@ -313,7 +331,7 @@ static void test_relabel(void)
 	CHECK(e && e->conns == 3 && e->bytes_out == 101 && e->bytes_in == 1001);
 
 	/* a second repeat answer finds nothing more */
-	CHECK(store_relabel_ip(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 0);
+	CHECK(relabel4(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 0);
 
 	/* rename into an existing named row: merge */
 	store_account(d, "5.6.7.8", 17, 53, RIP(5, 6, 7, 8), 1, 1, 1, 90);
@@ -323,7 +341,7 @@ static void test_relabel(void)
 	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 4), 0, 1, 0, 300);
 	before = d->ndest;
 	CHECK(count_label(d, "5.6.7.8") == 2);
-	CHECK(store_relabel_ip(0x0a000005, RIP(5, 6, 7, 8), "eight.example") == 2);
+	CHECK(relabel4(0x0a000005, RIP(5, 6, 7, 8), "eight.example") == 2);
 	CHECK(count_label(d, "5.6.7.8") == 0);
 	CHECK(d->ndest == before - 1);			/* tcp/443 merged, udp/53 renamed */
 	e = find_row(d, "eight.example", 6, 443);
@@ -374,7 +392,7 @@ static void test_relabel(void)
 		CHECK(store_bare_index_count() >= 100);
 		store_reset(t, false, 0x020000000099ULL);
 		CHECK(store_bare_index_count() >= 100);		/* stale, not yet noticed */
-		CHECK(store_relabel_ip(0x0a000099, RIP(11, 0, 0, 3), "gone.example") == 0);
+		CHECK(relabel4(0x0a000099, RIP(11, 0, 0, 3), "gone.example") == 0);
 		store_relabel_sweep(t, sweep_names, NULL);
 		CHECK(store_bare_index_count() < 10);
 		cfg.max_dest = 64;
@@ -399,16 +417,15 @@ static void test_relabel(void)
  *
  * The daemon's side is modelled as on_flow() does it: the label is the DNS
  * map's name, else the bare address; a DNS answer updates the map and calls
- * store_relabel_ip(); the refresh timer runs the sweep with the same map.
+ * relabel4(); the refresh timer runs the sweep with the same map.
  */
-static struct { uint32_t client, rip; const char *name; } fake_map[8];
+static struct { uint64_t client; uint32_t rip; const char *name; } fake_map[8];
 static int fake_n;
 
-static const char *fake_lookup(uint32_t client, uint32_t rip, void *ctx)
+static const char *fake_lookup4(uint64_t client, uint32_t rip)
 {
 	int i;
 
-	(void)ctx;
 	for (i = 0; i < fake_n; i++)
 		if (fake_map[i].client == client && fake_map[i].rip == rip)
 			return fake_map[i].name;
@@ -416,14 +433,23 @@ static const char *fake_lookup(uint32_t client, uint32_t rip, void *ctx)
 	return NULL;
 }
 
-/* nflog.c handle_dns(): map first, then rename rows opened before the answer */
-static void fake_dns(uint32_t client, uint32_t rip, const char *name)
+static const char *fake_lookup(uint64_t client, const struct cs_addr *rip, void *ctx)
 {
+	(void)ctx;
+	return addr_is4(rip) ? fake_lookup4(client, addr_v4(rip)) : NULL;
+}
+
+/* nflog.c handle_dns(): map first, then rename rows opened before the answer */
+static void fake_dns(uint64_t client, uint32_t rip, const char *name)
+{
+	struct cs_addr a;
+
 	fake_map[fake_n].client = client;
 	fake_map[fake_n].rip = rip;
 	fake_map[fake_n].name = name;
 	fake_n++;
-	store_relabel_ip(client, rip, name);
+	addr_from4(&a, rip);
+	store_relabel_ip(client, &a, name);
 }
 
 /* main.c on_flow() for a remote destination */
@@ -431,7 +457,7 @@ static void fake_flow(uint64_t id, uint32_t src, uint32_t dst, uint16_t port, bo
                       uint64_t out, uint64_t in, time_t now)
 {
 	struct device *d = store_get(store_main(), id, src, now, NULL);
-	const char *label = fake_lookup(src, dst, NULL);
+	const char *label = fake_lookup4(id, dst);
 	char ipb[16];
 
 	if (!label) {
@@ -462,10 +488,10 @@ static void test_restart_bare_rows(const char *tmpdir)
 	/* run 1: answer, NEW, bytes from a dump; the second address' NEW comes
 	 * before its answer is read (NFLOG flushes every 200 ms), so its row is
 	 * bare for a moment and is renamed into the named one by the answer */
-	fake_dns(cli, s3a, s3);
+	fake_dns(dev, s3a, s3);
 	fake_flow(dev, cli, s3a, 443, true, 0, 0, 1000);
 	fake_flow(dev, cli, s3b, 443, true, 0, 0, 1001);
-	fake_dns(cli, s3b, s3);
+	fake_dns(dev, s3b, s3);
 	fake_flow(dev, cli, s3a, 443, false, 500000, 20000, 1005);
 	fake_flow(dev, cli, s3b, 443, false, 300000, 9000, 1005);
 
@@ -790,8 +816,8 @@ static void test_v6_rows(void)
 	e = find_dest(d, "dual.example");
 	CHECK(e && e->bytes_out == 10);
 
-	/* the sweep names a bare IPv6 row from the device's named rows; the
-	 * lookup callback is never asked about an IPv6 address */
+	/* the sweep names a bare IPv6 row from the device's named rows when the
+	 * lookup callback has no name for it */
 	x = A6("2001:db8:1::5");
 	store_account_addr(d, "2001:db8:1::5", 17, 443, &x, 1, 1, 1, 120);
 	CHECK(find_dest(d, "2001:db8:1::5"));

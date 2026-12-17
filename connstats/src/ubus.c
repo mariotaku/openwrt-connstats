@@ -379,10 +379,10 @@ add_dest(struct blob_buf *buf, const struct dest *e)
 	/* a row that is still a bare address may have a reverse DNS name: a hint
 	 * only, never the label */
 	{
-		struct in_addr pa;
+		struct cs_addr pa;
 
-		if (inet_pton(AF_INET, e->label, &pa) == 1) {
-			const char *p = ptr_lookup(ntohl(pa.s_addr), cs_mono());
+		if (addr_parse(e->label, &pa)) {
+			const char *p = ptr_lookup(&pa, cs_mono());
 
 			if (p)
 				blobmsg_add_string(buf, "ptr", p);

@@ -97,22 +97,22 @@ void store_account(struct device *d, const char *label, uint8_t proto,
 void store_bypass(struct device *d, uint32_t flag, const char *reason);
 
 /* Destinations first seen as a bare IP address (IPv4 dotted quad or IPv6 in
- * the compressed form of inet_ntop) get their name later. The DNS names known
- * today are IPv4 only: bare IPv6 rows are named only from the device's own
- * named rows that list the address.
- * Immediate: a DNS answer says `client` looked up `name` for `rip`; every row
- * of that client's device labelled "<rip>" is renamed (merged into an existing
- * row of that name). Returns the number of rows renamed. */
-int store_relabel_ip(uint32_t client, uint32_t rip, const char *name);
+ * the compressed form of inet_ntop) get their name later.
+ * Immediate: a DNS answer or TLS server name says that the device `client`
+ * (its id, see dnsmap.h) knows `rip` as `name`; every row of that device
+ * labelled "<rip>" is renamed (merged into an existing row of that name).
+ * Returns the number of rows renamed. */
+int store_relabel_ip(uint64_t client, const struct cs_addr *rip, const char *name);
 
 /* Sweep: relabel every bare-IP row of every device in `t` for which
- * lookup(device ip, rip) returns a name. */
-typedef const char *(*relabel_lookup_fn)(uint32_t client, uint32_t rip, void *ctx);
+ * lookup(device id, rip) returns a name, else the name a row of that device
+ * already has for the address. */
+typedef const char *(*relabel_lookup_fn)(uint64_t client, const struct cs_addr *rip, void *ctx);
 int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
 
-/* called by the sweep for every IPv4 address that still has no name in
- * today's table (the reverse DNS lookup hooks in here) */
-extern void (*store_bare_hook)(uint32_t rip);
+/* called by the sweep for every address, IPv4 or IPv6, that still has no name
+ * in today's table (the reverse DNS lookup hooks in here) */
+extern void (*store_bare_hook)(const struct cs_addr *rip);
 
 extern unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
 size_t store_bare_index_count(void);
