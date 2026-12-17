@@ -27,6 +27,7 @@
 #include "connstats.h"
 #include "ct.h"
 #include "ident.h"
+#include "dohlist.h"
 #include "nflog.h"
 #include "dnsmap.h"
 #include "store.h"
@@ -53,13 +54,7 @@ static int nflog_active_group = -1;
 static struct uloop_timeout refresh_timer, save_timer, persist_timer;
 static struct uloop_fd sig_fd;
 
-/* well-known DoH resolvers, host order */
 #define IP4(a, b, c, d) (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
-static const uint32_t doh_ips[] = {
-	IP4(1, 1, 1, 1), IP4(1, 0, 0, 1), IP4(8, 8, 8, 8), IP4(8, 8, 4, 4),
-	IP4(9, 9, 9, 9), IP4(149, 112, 112, 112), IP4(208, 67, 222, 222),
-	IP4(208, 67, 220, 220), IP4(94, 140, 14, 14), IP4(94, 140, 15, 15),
-};
 
 void
 cs_log_info(const char *fmt, ...)
@@ -134,18 +129,6 @@ is_remote(uint32_t ip)
 	return !cs_is_lan(ip);
 }
 
-static bool
-is_doh(uint32_t ip)
-{
-	size_t i;
-
-	for (i = 0; i < sizeof(doh_ips) / sizeof(doh_ips[0]); i++)
-		if (doh_ips[i] == ip)
-			return true;
-
-	return false;
-}
-
 bool
 cs_selected(uint64_t id)
 {
@@ -202,7 +185,7 @@ on_flow(const struct ct_flow *f)
 	bool tcpudp = (f->proto == 6 || f->proto == 17);
 	bool dns = tcpudp && f->dport == 53;
 	bool dot = f->proto == 6 && f->dport == 853;
-	bool doh = tcpudp && f->dport == 443 && is_doh(f->dst);
+	bool doh = tcpudp && f->dport == 443 && doh_match(f->dst);
 	bool remote;
 	uint64_t id, via;
 	struct device *d;
@@ -383,6 +366,8 @@ cfg_load(void)
 	const char *v;
 
 	memset(&cfg, 0, sizeof(cfg));
+	doh_reset(true);
+	ident_set_lease_path(CS_LEASE_FILE);
 	cfg.refresh_interval = 30;
 	cfg.nflog_group = 53;
 	cfg.max_devices = 256;
@@ -472,6 +457,40 @@ cfg_load(void)
 	v = uci_lookup_option_string(u, s, "persist_path");
 	if (v && v[0])
 		snprintf(cfg.persist_path, sizeof(cfg.persist_path), "%s", v);
+
+	v = uci_lookup_option_string(u, s, "lease_file");
+	if (v && v[0])
+		snprintf(cfg.lease_file, sizeof(cfg.lease_file), "%s", v);
+
+	v = uci_lookup_option_string(u, s, "doh_builtin");
+	doh_reset(!(v && (!strcmp(v, "0") || !strcmp(v, "no") || !strcmp(v, "off") ||
+	                  !strcmp(v, "false") || !strcmp(v, "disabled"))));
+
+	o = uci_lookup_option(u, s, "doh_server");
+	if (o && o->type == UCI_TYPE_LIST) {
+		uci_foreach_element(&o->v.list, e)
+			doh_add(e->name);
+	}
+	else if (o && o->type == UCI_TYPE_STRING) {
+		doh_add(o->v.string);
+	}
+
+	/* dnsmasq's lease file: leasefile of the first dnsmasq section */
+	if (!uci_load(u, "dhcp", &pkg)) {
+		uci_foreach_element(&pkg->sections, e) {
+			struct uci_section *c = uci_to_section(e);
+
+			if (strcmp(c->type, "dnsmasq"))
+				continue;
+
+			v = uci_lookup_option_string(u, c, "leasefile");
+			if (v)
+				snprintf(cfg.dnsmasq_lease, sizeof(cfg.dnsmasq_lease), "%s", v);
+			break;
+		}
+	}
+
+	ident_set_lease_path(ident_pick_lease_path(cfg.lease_file, cfg.dnsmasq_lease));
 
 	uci_free_context(u);
 	return 0;
@@ -628,6 +647,8 @@ sighup_cb(struct uloop_fd *fd, unsigned int events UNUSED)
 	store_purge(store_main(), cs_selected);
 	setup_nflog();
 	subnets_refresh();
+	ident_poll();		/* a new lease file path or DoH list applies now */
+	leases_apply();
 	schedule_timers();
 }
 

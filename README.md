@@ -58,7 +58,7 @@ Conntrack only knows IP addresses. To label destinations with the name the clien
 
 ### DNS-bypass flag
 
-Informational, per device, with a reason: a flow to port 53 of anything other than the router's own address, a flow to port 853, or a flow to port 443 of one of ten well-known DoH resolver addresses (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 208.67.222.222, 208.67.220.220, 94.140.14.14, 94.140.15.15). The flag is set once seen and cleared only by a reset.
+Informational, per device, with a reason: a flow to port 53 of anything other than the router's own address, a flow to port 853, or a flow to port 443 of a DoH resolver address. The built-in list has ten well-known ones (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 208.67.222.222, 208.67.220.220, 94.140.14.14, 94.140.15.15). `list doh_server '<IPv4>'` adds addresses to it, and `option doh_builtin '0'` drops the built-in list so that only the `doh_server` entries count. An entry that is not a plain IPv4 address is ignored and logged at info level, and at most 64 entries are kept. The list is read again on reload. The flag is set once seen and cleared only by a reset.
 
 ### Aggregation and bounds
 
@@ -72,13 +72,15 @@ Some Wi-Fi extenders (repeaters in MAC-masquerading mode) rewrite the source MAC
 
 The device key is therefore resolved per IPv4 address, in this order:
 
-1. The MAC of the DHCP lease for the address (`/tmp/dhcp.leases`; static leases are listed there while active).
+1. The MAC of the DHCP lease for the address (dnsmasq's lease file, see below; static leases are listed there while active).
 2. Else the ARP MAC, but only if that MAC maps to exactly one LAN address in the current neighbour table.
 3. Else the address itself (the device is then shown with its IP as key, `no_mac`), which is also what happens when there is no ARP entry at all.
 
 When the ARP MAC differs from the identity MAC, it is kept on the device as `via_mac` (ubus `devices`, plus `via_hostname` when a lease owns that MAC, or the only lease sharing its first five bytes, which is how a multi-BSSID extender's radio MAC relates to its own lease) and the LuCI device list shows it as a small "via ..." note. The include/exclude selection compares the identity MAC.
 
 Resolution runs for every flow event, so it is a hash lookup (IP to identity and via) in a table that is rebuilt only when the lease file's mtime/size changed or the neighbour table was re-dumped. The lease file is checked, and the neighbour table re-dumped, once per `refresh_interval` and on a lookup miss (at most once a second). The hostname shown is the lease's hostname for the identity MAC.
+
+The lease file is chosen, in order, from the connstats option `lease_file` (UCI only, not in the LuCI form), the `leasefile` option of the first `dnsmasq` section in `/etc/config/dhcp`, and `/tmp/dhcp.leases`; empty and relative paths are skipped. It is applied at start and on reload (SIGHUP); a changed path makes the lease file be read again at once, while an unchanged path keeps the mtime/size/inode change detection. Only dnsmasq's lease file format is read: leases handed out by odhcpd (instead of dnsmasq) are not, so on such setups devices are identified by their ARP MAC or their IP only, with no hostname.
 
 Limits: a device that appeared under a MAC key and later shares that MAC with a second address (a client joins behind the same extender, no leases) switches to the address key from then on; what was counted before stays under the MAC. State saved by 0.1.0-r1 may hold one device that merged everything behind such an extender; it cannot be split, so clear it once with `ubus call connstats reset '{"mac":"<extender MAC>"}'`.
 

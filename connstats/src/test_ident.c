@@ -182,6 +182,44 @@ static void test_changes(void)
 	CHECK(id == (ID_IPFLAG | IP(16)));
 }
 
+static void test_lease_path(void)
+{
+	char other[400];
+	uint64_t via, id;
+	FILE *f;
+
+	/* path precedence: connstats option, else dnsmasq leasefile, else default */
+	CHECK(!strcmp(ident_pick_lease_path("/a/leases", "/b/leases"), "/a/leases"));
+	CHECK(!strcmp(ident_pick_lease_path(NULL, "/b/leases"), "/b/leases"));
+	CHECK(!strcmp(ident_pick_lease_path("", "/b/leases"), "/b/leases"));
+	CHECK(!strcmp(ident_pick_lease_path(NULL, NULL), CS_LEASE_FILE));
+	CHECK(!strcmp(ident_pick_lease_path("", ""), CS_LEASE_FILE));
+	CHECK(!strcmp(ident_pick_lease_path("relative", "also/relative"), CS_LEASE_FILE));
+	CHECK(!strcmp(ident_pick_lease_path("relative", "/b/leases"), "/b/leases"));
+
+	/* changing the path re-reads from the new file at once */
+	snprintf(other, sizeof(other), "%.380s.other", leasepath);
+	f = fopen(other, "w");
+	fputs("9999 02:00:00:00:dd:05 10.0.0.55 moved *\n", f);
+	fclose(f);
+	ident_set_lease_path(other);
+	id = ident_resolve(IP(55), &via);
+	CHECK(id == MAC(0xdd, 0x05));
+	CHECK(ident_hostname(MAC(0xdd, 0x05)) != NULL);
+
+	/* the same path again keeps the signature: no re-read */
+	ident_set_lease_path(other);
+	id = ident_resolve(IP(55), &via);
+	CHECK(id == MAC(0xdd, 0x05));
+
+	/* and back to the first (missing) file: leases are gone */
+	ident_set_lease_path(leasepath);
+	ident_poll();
+	id = ident_resolve(IP(55), &via);
+	CHECK(id == (ID_IPFLAG | IP(55)));
+	unlink(other);
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -193,6 +231,7 @@ int main(void)
 
 	test_identity();
 	test_changes();
+	test_lease_path();
 
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd))

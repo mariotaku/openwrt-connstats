@@ -32,6 +32,8 @@ struct cs_config {
 	int persist_interval;
 	char history_dir[160];
 	int history_days;
+	char lease_file[160];		/* connstats lease_file option, "" if unset */
+	char dnsmasq_lease[160];	/* leasefile of the first dnsmasq section */
 };
 
 extern struct cs_config cfg;

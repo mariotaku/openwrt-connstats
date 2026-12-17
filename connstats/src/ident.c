@@ -37,17 +37,39 @@ static size_t macs_cap;
 static struct lease *leases;
 static size_t n_leases, cap_leases;
 
-static const char *lease_path = CS_LEASE_FILE;
+static char lease_path[160] = CS_LEASE_FILE;
 static bool lease_sig_valid;
 static struct stat lease_sig;
 static unsigned int seen_gen;
 static bool built;
 static time_t last_sync = -100;
 
+static bool
+abs_path(const char *p)
+{
+	return p && p[0] == '/' && strlen(p) < sizeof(lease_path);
+}
+
+const char *
+ident_pick_lease_path(const char *opt, const char *dnsmasq)
+{
+	if (abs_path(opt))
+		return opt;
+
+	if (abs_path(dnsmasq))
+		return dnsmasq;
+
+	return CS_LEASE_FILE;
+}
+
 void
 ident_set_lease_path(const char *path)
 {
-	lease_path = path;
+	/* an unchanged path keeps its mtime/size/inode signature */
+	if (!strcmp(lease_path, path))
+		return;
+
+	snprintf(lease_path, sizeof(lease_path), "%s", path);
 	lease_sig_valid = false;
 	built = false;
 	last_sync = -100;

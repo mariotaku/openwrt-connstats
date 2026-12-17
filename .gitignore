@@ -3,3 +3,4 @@ connstats/src/test_dnsparse
 connstats/src/test_store
 *.o
 connstats/src/test_ident
+connstats/src/test_doh

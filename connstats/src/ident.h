@@ -33,7 +33,13 @@ const char *ident_hostname(uint64_t id);
 const char *ident_via_hostname(uint64_t via);
 
 
-/* test hook: lease file location */
+/* Lease file location. A changed path forces a re-read; the same path keeps
+ * the mtime/size/inode change detection as it was. */
 void ident_set_lease_path(const char *path);
+
+/* Precedence: the connstats lease_file option, else dnsmasq's leasefile, else
+ * CS_LEASE_FILE. Empty or relative paths are skipped. Pure; returns one of
+ * its arguments or the constant. */
+const char *ident_pick_lease_path(const char *opt, const char *dnsmasq);
 
 #endif
