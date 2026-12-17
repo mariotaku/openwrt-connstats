@@ -12,6 +12,8 @@
 #include <string.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <syslog.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/signalfd.h>
@@ -24,7 +26,7 @@
 
 #include "connstats.h"
 #include "ct.h"
-#include "neigh.h"
+#include "ident.h"
 #include "nflog.h"
 #include "dnsmap.h"
 #include "store.h"
@@ -58,6 +60,16 @@ static const uint32_t doh_ips[] = {
 	IP4(9, 9, 9, 9), IP4(149, 112, 112, 112), IP4(208, 67, 222, 222),
 	IP4(208, 67, 220, 220), IP4(94, 140, 14, 14), IP4(94, 140, 15, 15),
 };
+
+void
+cs_log_info(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsyslog(LOG_INFO, fmt, ap);
+	va_end(ap);
+}
 
 time_t
 cs_mono(void)
@@ -148,42 +160,24 @@ cs_selected(uint64_t id)
 
 /* ---- DHCP leases ---------------------------------------------------- */
 
+/* hostnames come from the lease file, read by ident.c */
+static void
+apply_hostname(struct device *d)
+{
+	const char *h = ident_hostname(d->id);
+
+	if (h)
+		snprintf(d->hostname, sizeof(d->hostname), "%s", h);
+}
+
 static void
 leases_apply(void)
 {
-	char line[256], mac[32], ip[32], host[64];
-	unsigned long exp;
-	FILE *f;
+	struct table *t = store_main();
+	int i;
 
-	if (!store_main()->ndev)
-		return;
-
-	f = fopen(CS_LEASE_FILE, "r");
-	if (!f)
-		return;
-
-	while (fgets(line, sizeof(line), f)) {
-		struct device *d;
-		uint64_t id;
-		int i;
-
-		if (sscanf(line, "%lu %31s %31s %63s", &exp, mac, ip, host) != 4)
-			continue;
-
-		if (!strcmp(host, "*"))
-			continue;
-
-		if (store_id_parse(mac, &id) && (d = store_find(store_main(), id))) {
-			for (i = 0; host[i]; i++)
-				if ((unsigned char)host[i] <= 0x20 || (unsigned char)host[i] >= 0x7f ||
-				    host[i] == '"' || host[i] == '\\')
-					host[i] = '_';
-
-			snprintf(d->hostname, sizeof(d->hostname), "%s", host);
-		}
-	}
-
-	fclose(f);
+	for (i = 0; i < t->ndev; i++)
+		apply_hostname(t->devs[i]);
 }
 
 /* ---- flows ---------------------------------------------------------- */
@@ -210,8 +204,7 @@ on_flow(const struct ct_flow *f)
 	bool dot = f->proto == 6 && f->dport == 853;
 	bool doh = tcpudp && f->dport == 443 && is_doh(f->dst);
 	bool remote;
-	uint8_t mac[6];
-	uint64_t id;
+	uint64_t id, via;
 	struct device *d;
 	bool created;
 	time_t wall;
@@ -225,16 +218,8 @@ on_flow(const struct ct_flow *f)
 	if (!remote && !(dns && !is_router(f->dst)))
 		return;
 
-	if (neigh_lookup(f->src, mac)) {
-		id = ID_IPFLAG | f->src;
-	}
-	else {
-		int i;
-
-		id = 0;
-		for (i = 0; i < 6; i++)
-			id = (id << 8) | mac[i];
-	}
+	/* lease MAC, else unique ARP MAC, else the address (hash lookup) */
+	id = ident_resolve(f->src, &via);
 
 	/* unselected devices are dropped here and never stored */
 	if (!cs_selected(id))
@@ -245,8 +230,10 @@ on_flow(const struct ct_flow *f)
 	if (!d)
 		return;
 
+	d->via = via;
+
 	if (created)
-		leases_apply();
+		apply_hostname(d);
 
 	if (dns && !is_router(f->dst))
 		add_bypass(d, BYP_DNS, "dns", f->dst);
@@ -485,6 +472,13 @@ cfg_load(void)
 	return 0;
 }
 
+/* the name some client looked up for this address (that client's first) */
+static const char *
+sweep_lookup(uint32_t client, uint32_t rip, void *ctx UNUSED)
+{
+	return dnsmap_lookup4(client, rip, cs_mono());
+}
+
 /* ---- timers --------------------------------------------------------- */
 
 static char cur_day[9];
@@ -512,7 +506,9 @@ refresh_cb(struct uloop_timeout *t)
 	else
 		cs_stat_ct_dumps++;
 
+	ident_poll();
 	leases_apply();
+	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 
 	/* netifd may not have brought the LAN up yet: ask again soon */
 	uloop_timeout_set(t, (n_subnets ? cfg.refresh_interval : 5) * 1000);
@@ -583,7 +579,9 @@ static void
 midnight_cb(struct uloop_timeout *t)
 {
 	ct_dump();
+	ident_poll();
 	leases_apply();
+	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 	close_day(cur_day);
 	history_day(0, cur_day);
 	do_save();
@@ -654,6 +652,7 @@ main(int argc, char **argv)
 	sigaddset(&set, SIGHUP);
 	sigprocmask(SIG_BLOCK, &set, NULL);
 
+	openlog("connstats", LOG_PID, LOG_DAEMON);
 	uloop_init();
 
 	cs_ubus_ctx = ubus_connect(NULL);
@@ -675,6 +674,7 @@ main(int argc, char **argv)
 		uloop_fd_add(&sig_fd, ULOOP_READ);
 
 	subnets_refresh();
+	ident_poll();
 
 	history_day(0, cur_day);
 

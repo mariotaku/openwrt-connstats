@@ -96,7 +96,7 @@ return view.extend({
 		}
 
 		nodes.push(E('p', {}, [
-			E('strong', {}, dev.hostname || '?'), ' - ', dev.mac, ' - ', dev.ip || '-', E('br'),
+			E('strong', {}, dev.hostname || '?'), ' - ', dev.mac, ' - ', dev.ip || '-', cs.viaNote(dev) || E('br'),
 			_('%d connections, %s out, %s in, %d destinations. First seen %s, last seen %s.')
 				.format(dev.conns, cs.bytes(dev.bytes_out), cs.bytes(dev.bytes_in),
 				        dev.destinations, cs.time(dev.first_seen), cs.time(dev.last_seen))

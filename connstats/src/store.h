@@ -16,8 +16,8 @@
 #define BYP_DOH		4	/* 443 to a well-known DoH resolver */
 #define BYP_N		3
 
-/* Device id: the MAC address as a 48 bit number, or (1ULL << 48 | ipv4)
- * when the neighbour table has no MAC for the address. */
+/* Device id: the MAC address as a 48 bit number (see ident.h for which MAC),
+ * or (1ULL << 48 | ipv4) when no MAC identifies the device. */
 #define ID_IPFLAG	(1ULL << 48)
 
 struct dest {
@@ -39,7 +39,9 @@ struct portstat {
 
 struct device {
 	uint64_t id;
+	uint64_t via;			/* ARP MAC when it differs from id, else 0 */
 	uint32_t ip;
+	bool tracked;			/* lives in today's table: bare-IP index applies */
 	char hostname[64];
 	uint64_t conns, bytes_out, bytes_in;
 	time_t first, last;
@@ -71,6 +73,20 @@ void store_account(struct device *d, const char *label, uint8_t proto,
                    uint16_t port, uint32_t rip, uint64_t conns,
                    uint64_t out, uint64_t in, time_t now);
 void store_bypass(struct device *d, uint32_t flag, const char *reason);
+
+/* Destinations first seen as a bare IP address get their name later.
+ * Immediate: a DNS answer says `client` looked up `name` for `rip`; every row
+ * of that client's device labelled "<rip>" is renamed (merged into an existing
+ * row of that name). Returns the number of rows renamed. */
+int store_relabel_ip(uint32_t client, uint32_t rip, const char *name);
+
+/* Sweep: relabel every bare-IP row of every device in `t` for which
+ * lookup(device ip, rip) returns a name. */
+typedef const char *(*relabel_lookup_fn)(uint32_t client, uint32_t rip, void *ctx);
+int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
+
+extern unsigned long store_stat_relabelled, store_stat_merged;
+size_t store_bare_index_count(void);
 
 void store_reset(struct table *t, bool all, uint64_t id);
 void store_purge(struct table *t, bool (*keep)(uint64_t id));

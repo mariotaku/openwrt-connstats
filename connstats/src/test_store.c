@@ -217,6 +217,164 @@ static void test_history(const char *tmpdir)
 	store_free(&today);
 }
 
+
+#define RIP(a, b, c, d) (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
+
+static int count_label(struct device *d, const char *label)
+{
+	int i, n = 0;
+
+	for (i = 0; i < d->ndest; i++)
+		if (!strcmp(d->dest[i].label, label))
+			n++;
+
+	return n;
+}
+
+static struct dest *find_row(struct device *d, const char *label, uint8_t proto, uint16_t port)
+{
+	int i;
+
+	for (i = 0; i < d->ndest; i++)
+		if (!strcmp(d->dest[i].label, label) && d->dest[i].proto == proto &&
+		    d->dest[i].port == port)
+			return &d->dest[i];
+
+	return NULL;
+}
+
+static const char *sweep_names(uint32_t client, uint32_t rip, void *ctx)
+{
+	(void)ctx;
+
+	if (client == 0x0a000005 && rip == RIP(1, 2, 3, 4))
+		return "four.example";
+	if (rip == RIP(5, 6, 7, 8))
+		return "eight.example";
+
+	return NULL;
+}
+
+static void test_relabel(void)
+{
+	struct table *t = store_main(), other = { 0 };
+	struct device *d, *d2;
+	struct dest *e;
+	int before;
+
+	cfg.max_devices = 16;
+	cfg.max_dest = 64;
+	store_reset(t, true, 0);
+	CHECK(store_bare_index_count() == 0);
+
+	d = store_get(t, 0x020000000005ULL, 0x0a000005, 100, NULL);
+	d2 = store_get(t, 0x020000000006ULL, 0x0a000006, 100, NULL);
+
+	/* a table that is not today's one never touches the index */
+	store_account(store_get(&other, 1, 1, 1, NULL), "9.9.9.9", 6, 443, RIP(9, 9, 9, 9), 1, 1, 1, 1);
+	CHECK(store_bare_index_count() == 0);
+	store_free(&other);
+
+	/* bare rows: tcp/443 and udp/443 of 1.2.3.4, a named row, another IP */
+	store_account(d, "1.2.3.4", 6, 443, RIP(1, 2, 3, 4), 2, 100, 1000, 100);
+	store_account(d, "1.2.3.4", 17, 443, RIP(1, 2, 3, 4), 1, 10, 10, 120);
+	store_account(d, "1.2.3.4", 6, 80, RIP(1, 2, 3, 4), 1, 1, 1, 130);
+	store_account(d, "5.6.7.8", 6, 443, RIP(5, 6, 7, 8), 1, 5, 5, 140);
+	store_account(d2, "1.2.3.4", 6, 443, RIP(1, 2, 3, 4), 1, 7, 7, 150);
+	CHECK(d->ndest == 4 && count_label(d, "1.2.3.4") == 3);
+	CHECK(store_bare_index_count() == 3);	/* (d,1.2.3.4) (d,5.6.7.8) (d2,1.2.3.4) */
+
+	/* nothing indexed for this address: no change */
+	CHECK(store_relabel_ip(0x0a000005, RIP(8, 8, 8, 8), "x.example") == 0);
+
+	/* the answer is for another client than the row owner: no change */
+	CHECK(store_relabel_ip(0x0a0000ff, RIP(1, 2, 3, 4), "x.example") == 0);
+	CHECK(count_label(d, "1.2.3.4") == 3 && store_bare_index_count() == 3);
+
+	/* rename without an existing named row */
+	CHECK(store_relabel_ip(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 3);
+	CHECK(count_label(d, "1.2.3.4") == 0 && count_label(d, "four.example") == 3);
+	CHECK(d->ndest == 4);
+	CHECK(count_label(d2, "1.2.3.4") == 1);		/* the other client's row is untouched */
+	CHECK(store_bare_index_count() == 2);
+
+	/* the renamed row is found by later accounting under the new name */
+	store_account(d, "four.example", 6, 443, RIP(1, 2, 3, 4), 1, 1, 1, 200);
+	CHECK(d->ndest == 4);
+	e = find_row(d, "four.example", 6, 443);
+	CHECK(e && e->conns == 3 && e->bytes_out == 101 && e->bytes_in == 1001);
+
+	/* a second repeat answer finds nothing more */
+	CHECK(store_relabel_ip(0x0a000005, RIP(1, 2, 3, 4), "four.example") == 0);
+
+	/* rename into an existing named row: merge */
+	store_account(d, "5.6.7.8", 17, 53, RIP(5, 6, 7, 8), 1, 1, 1, 90);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 1), 4, 400, 4000, 50);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 2), 0, 0, 0, 300);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 3), 0, 0, 0, 300);
+	store_account(d, "eight.example", 6, 443, RIP(10, 0, 0, 4), 0, 0, 0, 300);
+	before = d->ndest;
+	CHECK(count_label(d, "5.6.7.8") == 2);
+	CHECK(store_relabel_ip(0x0a000005, RIP(5, 6, 7, 8), "eight.example") == 2);
+	CHECK(count_label(d, "5.6.7.8") == 0);
+	CHECK(d->ndest == before - 1);			/* tcp/443 merged, udp/53 renamed */
+	e = find_row(d, "eight.example", 6, 443);
+	CHECK(e && e->conns == 1 + 4 && e->bytes_out == 5 + 400 && e->bytes_in == 5 + 4000);
+	CHECK(e && e->first == 50 && e->last == 300);
+	CHECK(e && e->nips == DEST_IPS);
+	CHECK(find_row(d, "eight.example", 17, 53) != NULL);
+	CHECK(count_label(d, "eight.example") == 2);
+	CHECK(store_bare_index_count() == 1);
+	/* totals are untouched by relabelling */
+	CHECK(d->conns == 2 + 1 + 1 + 1 + 1 + 1 + 4 + 0 + 0 + 0 && d->bytes_out == 100 + 10 + 1 + 5 + 1 + 1 + 400);
+
+	/* sweep: the bare row of d2 (1.2.3.4) is not named for its client
+	 * (the lookup only knows client 10.0.0.5), a new bare row for d is */
+	store_account(d, "1.2.3.4", 6, 8080, RIP(1, 2, 3, 4), 1, 1, 1, 400);
+	store_account(d, "7.7.7.7", 6, 443, RIP(7, 7, 7, 7), 1, 1, 1, 400);
+	store_account(d2, "5.6.7.8", 6, 443, RIP(5, 6, 7, 8), 1, 1, 1, 400);
+	store_account(d2, "eight.example", 6, 443, RIP(5, 6, 7, 8), 1, 2, 2, 500);
+	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 2);
+	CHECK(count_label(d, "1.2.3.4") == 0 && find_row(d, "four.example", 6, 8080));
+	CHECK(count_label(d, "7.7.7.7") == 1);
+	CHECK(count_label(d2, "1.2.3.4") == 1);
+	CHECK(count_label(d2, "5.6.7.8") == 0);
+	e = find_row(d2, "eight.example", 6, 443);
+	CHECK(e && e->conns == 2 && e->bytes_out == 3);	/* swept row merged into the named one */
+	CHECK(d2->ndest == 2);
+
+	/* a sweep that matches nothing changes nothing */
+	CHECK(store_relabel_sweep(t, sweep_names, NULL) == 0);
+
+	/* stale index entries (device gone) are dropped once they outnumber the
+	 * live bare rows */
+	{
+		struct device *g = store_get(t, 0x020000000099ULL, 0x0a000099, 100, NULL);
+		int i;
+
+		cfg.max_dest = 256;
+		for (i = 0; i < 100; i++)
+			store_account(g, "x", 6, 443, 0, 0, 0, 0, 1);	/* named rows: no index */
+		for (i = 0; i < 100; i++) {
+			char l[20];
+
+			snprintf(l, sizeof(l), "11.0.0.%d", i);
+			store_account(g, l, 6, 443, RIP(11, 0, 0, i), 1, 1, 1, 1);
+		}
+		CHECK(store_bare_index_count() >= 100);
+		store_reset(t, false, 0x020000000099ULL);
+		CHECK(store_bare_index_count() >= 100);		/* stale, not yet noticed */
+		CHECK(store_relabel_ip(0x0a000099, RIP(11, 0, 0, 3), "gone.example") == 0);
+		store_relabel_sweep(t, sweep_names, NULL);
+		CHECK(store_bare_index_count() < 10);
+		cfg.max_dest = 64;
+	}
+
+	/* the index follows the table: a reset clears it */
+	store_reset(t, true, 0);
+	CHECK(store_bare_index_count() == 0);
+}
+
 static uint32_t rnd_state = 12345;
 static uint32_t rnd(void)
 {
@@ -272,6 +430,7 @@ int main(void)
 
 	test_bounds_and_roundtrip(dir);
 	test_history(dir);
+	test_relabel();
 	test_size(dir);
 
 	{

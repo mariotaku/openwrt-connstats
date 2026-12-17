@@ -1,0 +1,369 @@
+/* SPDX-License-Identifier: ISC */
+/* Device identity resolution: DHCP lease MAC, else unique ARP MAC, else IP. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "connstats.h"
+#include "neigh.h"
+#include "store.h"
+#include "ident.h"
+
+struct ent {
+	uint32_t ip;
+	bool used;
+	uint64_t arp;		/* MAC in the neighbour table, 0 if none */
+	uint64_t lease;		/* MAC of the DHCP lease, 0 if none */
+	uint64_t id, via;	/* resolved */
+};
+
+struct macent {
+	uint64_t mac;		/* 0: free */
+	unsigned int n;		/* LAN addresses on this MAC */
+};
+
+struct lease {
+	uint64_t id;
+	uint32_t ip;
+	char host[64];
+};
+
+static struct ent *map;
+static size_t map_cap;
+static struct macent *macs;
+static size_t macs_cap;
+static struct lease *leases;
+static size_t n_leases, cap_leases;
+
+static const char *lease_path = CS_LEASE_FILE;
+static bool lease_sig_valid;
+static struct stat lease_sig;
+static unsigned int seen_gen;
+static bool built;
+static time_t last_sync = -100;
+
+void
+ident_set_lease_path(const char *path)
+{
+	lease_path = path;
+	lease_sig_valid = false;
+	built = false;
+	last_sync = -100;
+}
+
+static size_t
+pow2(size_t n)
+{
+	size_t p = 16;
+
+	while (p < n)
+		p <<= 1;
+
+	return p;
+}
+
+static uint32_t
+hash64(uint64_t v)
+{
+	v *= 0x9e3779b97f4a7c15ULL;
+	return (uint32_t)(v >> 32);
+}
+
+static struct ent *
+map_find(uint32_t ip, bool insert)
+{
+	size_t i = hash64(ip) & (map_cap - 1), n;
+
+	if (!map_cap)
+		return NULL;
+
+	for (n = 0; n < map_cap; n++, i = (i + 1) & (map_cap - 1)) {
+		if (!map[i].used) {
+			if (!insert)
+				return NULL;
+
+			map[i].used = true;
+			map[i].ip = ip;
+			return &map[i];
+		}
+
+		if (map[i].ip == ip)
+			return &map[i];
+	}
+
+	return NULL;
+}
+
+static struct macent *
+mac_find(uint64_t mac, bool insert)
+{
+	size_t i = hash64(mac) & (macs_cap - 1), n;
+
+	if (!macs_cap)
+		return NULL;
+
+	for (n = 0; n < macs_cap; n++, i = (i + 1) & (macs_cap - 1)) {
+		if (!macs[i].mac) {
+			if (!insert)
+				return NULL;
+
+			macs[i].mac = mac;
+			return &macs[i];
+		}
+
+		if (macs[i].mac == mac)
+			return &macs[i];
+	}
+
+	return NULL;
+}
+
+static uint64_t
+mac_id(const uint8_t *m)
+{
+	uint64_t id = 0;
+	int i;
+
+	for (i = 0; i < 6; i++)
+		id = (id << 8) | m[i];
+
+	return id;
+}
+
+/* ---- leases --------------------------------------------------------- */
+
+static void
+leases_load(void)
+{
+	char line[256], mac[32], ip[32], host[64];
+	unsigned long exp;
+	FILE *f;
+
+	n_leases = 0;
+
+	f = fopen(lease_path, "r");
+	if (!f)
+		return;
+
+	while (fgets(line, sizeof(line), f)) {
+		struct lease *l;
+		uint64_t id, a;
+		unsigned int i;
+
+		if (sscanf(line, "%lu %31s %31s %63s", &exp, mac, ip, host) != 4)
+			continue;
+
+		if (!store_id_parse(mac, &id) || (id & ID_IPFLAG) ||
+		    !store_id_parse(ip, &a) || !(a & ID_IPFLAG))
+			continue;
+
+		if (n_leases >= cap_leases) {
+			size_t cap = cap_leases ? cap_leases * 2 : 64;
+			struct lease *n = realloc(leases, cap * sizeof(*n));
+
+			if (!n)
+				break;
+
+			leases = n;
+			cap_leases = cap;
+		}
+
+		l = &leases[n_leases++];
+		l->id = id;
+		l->ip = (uint32_t)a;
+
+		if (!strcmp(host, "*"))
+			host[0] = 0;
+
+		for (i = 0; host[i]; i++)
+			if ((unsigned char)host[i] <= 0x20 || (unsigned char)host[i] >= 0x7f ||
+			    host[i] == '"' || host[i] == '\\')
+				host[i] = '_';
+
+		snprintf(l->host, sizeof(l->host), "%s", host);
+	}
+
+	fclose(f);
+}
+
+/* true when the lease file was (re)read */
+static bool
+leases_check(void)
+{
+	struct stat st;
+	bool ok = stat(lease_path, &st) == 0;
+
+	if (lease_sig_valid && ok == (lease_sig.st_ino != 0) &&
+	    (!ok || (st.st_mtim.tv_sec == lease_sig.st_mtim.tv_sec &&
+	             st.st_mtim.tv_nsec == lease_sig.st_mtim.tv_nsec &&
+	             st.st_size == lease_sig.st_size && st.st_ino == lease_sig.st_ino)))
+		return false;
+
+	if (ok)
+		lease_sig = st;
+	else
+		memset(&lease_sig, 0, sizeof(lease_sig));
+
+	lease_sig_valid = true;
+	leases_load();
+	return true;
+}
+
+/* ---- table ---------------------------------------------------------- */
+
+static void
+arp_add(uint32_t ip, const uint8_t mac[6], void *arg UNUSED)
+{
+	struct ent *e;
+	struct macent *m;
+	uint64_t id = mac_id(mac);
+
+	if (!cs_is_lan(ip))
+		return;
+
+	e = map_find(ip, true);
+	if (e)
+		e->arp = id;
+
+	m = mac_find(id, true);
+	if (m)
+		m->n++;
+}
+
+static void
+rebuild(void)
+{
+	size_t i, n = neigh_count();
+	struct ent *e;
+
+	free(map);
+	free(macs);
+	map_cap = pow2(2 * (n + n_leases));
+	macs_cap = pow2(2 * n);
+	map = calloc(map_cap, sizeof(*map));
+	macs = calloc(macs_cap, sizeof(*macs));
+
+	if (!map || !macs) {
+		free(map);
+		free(macs);
+		map = NULL;
+		macs = NULL;
+		map_cap = macs_cap = 0;
+		return;
+	}
+
+	neigh_foreach(arp_add, NULL);
+
+	for (i = 0; i < n_leases; i++) {
+		if (!cs_is_lan(leases[i].ip))
+			continue;
+
+		e = map_find(leases[i].ip, true);
+		if (e)
+			e->lease = leases[i].id;
+	}
+
+	for (i = 0; i < map_cap; i++) {
+		struct macent *m;
+
+		e = &map[i];
+		if (!e->used)
+			continue;
+
+		if (e->lease) {
+			e->id = e->lease;
+			e->via = e->arp != e->lease ? e->arp : 0;
+		}
+		else if ((m = mac_find(e->arp, false)) && m->n == 1) {
+			e->id = e->arp;
+			e->via = 0;
+		}
+		else {
+			e->id = ID_IPFLAG | e->ip;
+			e->via = e->arp;
+		}
+	}
+
+	built = true;
+	seen_gen = neigh_generation();
+}
+
+static void
+sync(bool miss)
+{
+	bool changed;
+
+	last_sync = cs_mono();
+
+	/* a lookup miss may mean a new neighbour: re-dump, at most once a second */
+	if (miss)
+		neigh_poll(1);
+
+	changed = leases_check();
+
+	if (changed || !built || neigh_generation() != seen_gen)
+		rebuild();
+}
+
+void
+ident_poll(void)
+{
+	last_sync = cs_mono();
+	neigh_poll(0);
+	sync(false);
+}
+
+uint64_t
+ident_resolve(uint32_t ip, uint64_t *via)
+{
+	struct ent *e = map_find(ip, false);
+
+	if (!e && (!built || cs_mono() - last_sync >= 1)) {
+		sync(true);
+		e = map_find(ip, false);
+	}
+
+	if (e) {
+		*via = e->via;
+		return e->id;
+	}
+
+	*via = 0;
+	return ID_IPFLAG | ip;
+}
+
+const char *
+ident_hostname(uint64_t id)
+{
+	size_t i;
+
+	for (i = 0; i < n_leases; i++)
+		if (leases[i].id == id && leases[i].host[0])
+			return leases[i].host;
+
+	return NULL;
+}
+
+const char *
+ident_via_hostname(uint64_t via)
+{
+	const char *near = NULL;
+	size_t i;
+	int nnear = 0;
+
+	for (i = 0; i < n_leases; i++)
+		if (leases[i].id == via && leases[i].host[0])
+			return leases[i].host;
+
+	for (i = 0; i < n_leases; i++) {
+		if ((leases[i].id >> 8) == (via >> 8) && leases[i].host[0] &&
+		    (!near || strcmp(near, leases[i].host))) {
+			near = leases[i].host;
+			nnear++;
+		}
+	}
+
+	return nnear == 1 ? near : NULL;
+}

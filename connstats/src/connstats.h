@@ -36,6 +36,9 @@ struct cs_config {
 
 extern struct cs_config cfg;
 
+/* syslog at info level (printf style) */
+void cs_log_info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 /* monotonic seconds */
 time_t cs_mono(void);
 

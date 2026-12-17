@@ -16,7 +16,7 @@ luci-app-connstats/         LuCI app (JS views, menu, rpcd ACL)
 
 Add it to a buildroot with `src-link connstats /path/to/this/repo` in `feeds.conf`, then `./scripts/feeds update connstats && ./scripts/feeds install -a -p connstats`.
 
-Host-side unit tests (DNS reply parser, device tables, persistence): `make -C connstats/src test`.
+Host-side unit tests (DNS reply parser, device tables, persistence, relabelling, and device identity): `make -C connstats/src test`.
 
 ## Decisions
 
@@ -30,7 +30,7 @@ The conntrack code is derived from [nlbwmon](https://github.com/jow-/nlbwmon) by
 - The convention that a NEW event counts one connection and a DESTROY event or dump only adds bytes.
 - The RTM_GETNEIGH based IP to MAC lookup.
 
-Changes: IPv4 only, a separate netlink socket for the dump (nlbwmon shares one with the events), flows are handed to a callback, and the whole neighbour table is cached with one dump per second at most instead of one dump per lookup.
+Changes: IPv4 only, a separate netlink socket for the dump (nlbwmon shares one with the events), flows are handed to a callback, and the whole neighbour table is cached with one dump per second at most instead of one dump per lookup. The 1 MiB receive buffer for the event socket is requested within `net.core.rmem_max` first and then raised with `SO_RCVBUFFORCE` (the daemon runs as root); if that fails the clamp is logged at info level.
 
 ### Counter semantics, and why the package conflicts with nlbwmon
 
@@ -54,6 +54,7 @@ Conntrack only knows IP addresses. To label destinations with the name the clien
 - The daemon reads the NFLOG group over a plain `AF_NETLINK/NETLINK_NETFILTER` socket (about 100 lines in `nflog.c`) rather than libnetfilter-log, which would add roughly 20 KB and two dependencies for nothing. Only DNS replies ever reach userspace.
 - `dnsparse.c` parses the reply with `dn_expand()` from libc. Every A/AAAA record whose owner name leads back to the first question name through the CNAME records is mapped to that question name. Unrelated records are ignored.
 - The mapping is kept per client and globally, each bounded to 4096 entries (LRU) with a 24 h maximum age regardless of TTL. A destination is labelled with the name that device looked up for that IP, else the global mapping, else the IP.
+- A label is fixed when the row is created, so a flow that was already open when the daemon started, or that was opened from the device's own DNS cache, first appears as a bare IP. Such rows are renamed later, see "Relabelling of bare-IP destinations".
 
 ### DNS-bypass flag
 
@@ -67,11 +68,36 @@ Per device: a table keyed by (label, protocol, remote port) with conns, bytes ou
 
 ### Device identity and selection
 
-The device key is the MAC from the kernel neighbour table, or the IP address if there is none. The hostname comes from `/tmp/dhcp.leases`. With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. Unselected devices are dropped right after the neighbour lookup and nothing about them is stored; a config change (procd reload trigger, SIGHUP) purges devices that became unselected.
+Some Wi-Fi extenders (repeaters in MAC-masquerading mode) rewrite the source MAC of every client behind them, so the router's neighbour table shows all of those clients on the extender's MAC. Keying devices by the ARP MAC merged eight devices into one on the router this was built for. DHCP is unaffected, because a lease carries the client's own `chaddr`.
+
+The device key is therefore resolved per IPv4 address, in this order:
+
+1. The MAC of the DHCP lease for the address (`/tmp/dhcp.leases`; static leases are listed there while active).
+2. Else the ARP MAC, but only if that MAC maps to exactly one LAN address in the current neighbour table.
+3. Else the address itself (the device is then shown with its IP as key, `no_mac`), which is also what happens when there is no ARP entry at all.
+
+When the ARP MAC differs from the identity MAC, it is kept on the device as `via_mac` (ubus `devices`, plus `via_hostname` when a lease owns that MAC, or the only lease sharing its first five bytes, which is how a multi-BSSID extender's radio MAC relates to its own lease) and the LuCI device list shows it as a small "via ..." note. The include/exclude selection compares the identity MAC.
+
+Resolution runs for every flow event, so it is a hash lookup (IP to identity and via) in a table that is rebuilt only when the lease file's mtime/size changed or the neighbour table was re-dumped. The lease file is checked, and the neighbour table re-dumped, once per `refresh_interval` and on a lookup miss (at most once a second). The hostname shown is the lease's hostname for the identity MAC.
+
+Limits: a device that appeared under a MAC key and later shares that MAC with a second address (a client joins behind the same extender, no leases) switches to the address key from then on; what was counted before stays under the MAC. State saved by 0.1.0-r1 may hold one device that merged everything behind such an extender; it cannot be split, so clear it once with `ubus call connstats reset '{"mac":"<extender MAC>"}'`.
+
+Unselected devices are dropped right after identity resolution and nothing about them is stored. The hostname comes from the lease. With `option mode 'exclude'` every device is tracked except the listed MACs; with `include` only the listed MACs are. A config change (procd reload trigger, SIGHUP) purges devices that became unselected.
+
+### Relabelling of bare-IP destinations
+
+A row whose label is a bare IP address means no name was known for it when the row was created. Names that arrive later are applied to those rows, today's table only (finished days in `history_dir` are never rewritten, and today's table is relabelled before it is written at midnight):
+
+- Immediately: when a DNS answer says client C looked up name N for IPv4 address X, C's device rows labelled `X` are renamed to N. If a row (N, protocol, port) already exists it absorbs the old one: counters are summed, `first_seen` is the minimum, `last_seen` the maximum, remote IPs are united up to four. The match is found through a hash set of (device, remote IP) pairs that is filled whenever a bare-IP row is created, so an answer for an address nobody holds a bare row for costs one hash probe. Entries that went stale (row evicted, device gone) cost one failed row scan and are dropped when they outnumber the live bare rows.
+- Periodic sweep: once per `refresh_interval`, after the conntrack dump (and before the midnight write), every bare-IP row is looked up in the DNS maps (the device's own first, then the global map built from every client's answers) and relabelled the same way. It is a bounded pass over at most `max_devices` x `max_dest_per_device` rows, and allocates nothing when nothing matches.
+
+ubus `status` reports `relabelled_rows`, `relabel_merged_rows` and `bare_ip_index`.
+
+Rows labelled by an IP address still appear: for devices that never use plain DNS through the router (DNS over HTTPS or TLS, a hardcoded resolver, hardcoded addresses) there is no answer to learn a name from, and the row stays as an IP, usually with the DNS-bypass flag set.
 
 ### Persistence
 
-State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port.
+State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on stop, and loaded at start. `persist_path` (off by default) additionally writes the same file to flash every `persist_interval` (at least 3600 s) and on stop, and is loaded when `/tmp/connstats/state` does not exist. The format is plain text, one line per device, destination and port. A device line ends with its `via_mac` (`-` if none).
 
 ### Daily history
 

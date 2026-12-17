@@ -37,7 +37,6 @@
 #include "neigh.h"
 
 #define NEIGH_SLOTS	2048	/* open addressing, power of two */
-#define NEIGH_MAXAGE	60	/* seconds before a cached entry is re-checked */
 
 struct slot {
 	uint32_t ip;
@@ -48,6 +47,7 @@ struct slot {
 static struct slot cache[NEIGH_SLOTS];
 static size_t cache_n;
 static time_t last_dump = -100;
+static unsigned int generation;
 
 static struct nl_sock *rt_sock;
 static struct nl_cb *rt_cb;
@@ -165,6 +165,7 @@ neigh_refresh(time_t now)
 	struct nl_msg *msg;
 
 	last_dump = now;
+	generation++;
 
 	if (!rt_sock && rt_connect())
 		return;
@@ -188,35 +189,33 @@ neigh_refresh(time_t now)
 			break;
 }
 
-static struct slot *
-cache_get(uint32_t ip)
-{
-	uint32_t i = (ip * 2654435761u) & (NEIGH_SLOTS - 1);
-	int probes;
-
-	for (probes = 0; probes < NEIGH_SLOTS && cache[i].used;
-	     probes++, i = (i + 1) & (NEIGH_SLOTS - 1))
-		if (cache[i].ip == ip)
-			return &cache[i];
-
-	return NULL;
-}
-
-int
-neigh_lookup(uint32_t ip, uint8_t mac[6])
+void
+neigh_poll(int min_age)
 {
 	time_t now = cs_mono();
-	struct slot *s = cache_get(ip);
 
-	/* a miss, or an old cache, triggers one table dump per second at most */
-	if ((!s || now - last_dump > NEIGH_MAXAGE) && now - last_dump >= 1) {
+	if (now - last_dump >= min_age)
 		neigh_refresh(now);
-		s = cache_get(ip);
-	}
+}
 
-	if (!s)
-		return -ENOENT;
+unsigned int
+neigh_generation(void)
+{
+	return generation;
+}
 
-	memcpy(mac, s->mac, 6);
-	return 0;
+size_t
+neigh_count(void)
+{
+	return cache_n;
+}
+
+void
+neigh_foreach(void (*cb)(uint32_t ip, const uint8_t mac[6], void *arg), void *arg)
+{
+	size_t i;
+
+	for (i = 0; i < NEIGH_SLOTS; i++)
+		if (cache[i].used)
+			cb(cache[i].ip, cache[i].mac, arg);
 }

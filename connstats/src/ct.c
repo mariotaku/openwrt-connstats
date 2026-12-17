@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <endian.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
 
 #include <netlink/netlink.h>
 #include <netlink/genl/genl.h>
@@ -236,14 +237,12 @@ handle_seq(struct nl_msg *msg UNUSED, void *arg UNUSED)
 	return NL_OK;
 }
 
-static void
-check_rmem_max(int bufsize)
+static int
+rmem_max(void)
 {
 	char buf[16];
 	int max = 0;
-	FILE *f;
-
-	f = fopen("/proc/sys/net/core/rmem_max", "r");
+	FILE *f = fopen("/proc/sys/net/core/rmem_max", "r");
 
 	if (f) {
 		if (fgets(buf, sizeof(buf), f))
@@ -252,10 +251,30 @@ check_rmem_max(int bufsize)
 		fclose(f);
 	}
 
-	if (bufsize > max)
-		fprintf(stderr,
-		        "The netlink receive buffer size of %d bytes will be capped to %d bytes\n"
-		        "by the kernel (net.core.rmem_max).\n", bufsize, max);
+	return max;
+}
+
+/* The unprivileged request is clamped to net.core.rmem_max up front (the
+ * kernel would do that silently anyway); the daemon runs as root, so
+ * SO_RCVBUFFORCE then raises it to what was asked for. */
+static int
+set_rcvbuf(struct nl_sock *sk, int bufsize)
+{
+	int max = rmem_max(), want = bufsize;
+
+	if (max > 0 && want > max)
+		want = max;
+
+	if (nl_socket_set_buffer_size(sk, want, 0))
+		return -errno;
+
+	if (want < bufsize &&
+	    setsockopt(nl_socket_get_fd(sk), SOL_SOCKET, SO_RCVBUFFORCE,
+	               &bufsize, sizeof(bufsize)))
+		cs_log_info("netlink receive buffer limited to %d bytes by net.core.rmem_max "
+		            "(%d requested)", want, bufsize);
+
+	return 0;
 }
 
 int
@@ -275,9 +294,7 @@ ct_connect(int bufsize, ct_flow_cb cb)
 	                                  NFNLGRP_CONNTRACK_DESTROY, 0))
 		return -errno;
 
-	check_rmem_max(bufsize);
-
-	if (nl_socket_set_buffer_size(nl, bufsize, 0))
+	if (set_rcvbuf(nl, bufsize))
 		return -errno;
 
 	ufd.cb = handle_event;

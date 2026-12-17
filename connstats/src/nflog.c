@@ -20,6 +20,7 @@
 #include "connstats.h"
 #include "dnsparse.h"
 #include "dnsmap.h"
+#include "store.h"
 #include "nflog.h"
 
 static struct uloop_fd ufd = { .fd = -1 };
@@ -43,6 +44,9 @@ handle_dns(uint32_t client, const uint8_t *dns, size_t len)
 
 			memcpy(&v, a->addr, 4);
 			dnsmap_add4(client, ntohl(v), res.qname, now);
+
+			/* rows opened before this answer was seen carry the bare address */
+			store_relabel_ip(client, ntohl(v), res.qname);
 		}
 		else {
 			dnsmap_add6(client, a->addr, res.qname, now);

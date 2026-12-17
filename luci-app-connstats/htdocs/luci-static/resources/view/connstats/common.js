@@ -26,6 +26,16 @@ return baseclass.extend({
 		return new Date(ts * 1000).toLocaleString();
 	},
 
+	/* "via <mac> (<hostname of the lease owning it>)" for a device seen through
+	 * a MAC-rewriting extender, as a small note; null when seen directly */
+	viaNote: function(d) {
+		if (!d.via_mac)
+			return null;
+
+		return E('small', { 'style': 'display:block;opacity:.7', 'title': _('The neighbour table shows this MAC for the device; its own MAC comes from the DHCP lease') },
+			_('via %s').format(d.via_hostname || d.via_mac) + (d.via_hostname ? ' (' + d.via_mac + ')' : ''));
+	},
+
 	deviceURL: function(mac, days) {
 		return L.url('admin/status/connstats/device') + '?mac=' + encodeURIComponent(mac) +
 			(days > 1 ? '&days=' + days : '');

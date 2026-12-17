@@ -83,7 +83,7 @@ return view.extend({
 
 			return [
 				d.nodata ? name : E('a', { href: cs.deviceURL(d.mac, self.days) }, name),
-				d.mac,
+				E('span', {}, [ d.mac, cs.viaNote(d) ]),
 				d.ip || '-',
 				'%d'.format(d.conns),
 				'%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in)),

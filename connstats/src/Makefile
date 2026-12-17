@@ -7,7 +7,7 @@ CFLAGS ?= -O2
 WARN = -Wall -Wextra
 STD = -std=gnu99 -D_GNU_SOURCE
 
-OBJS = main.o ct.o neigh.o dnsparse.o dnsmap.o nflog.o store.o history.o ubus.o
+OBJS = main.o ct.o neigh.o dnsparse.o dnsmap.o nflog.o store.o ident.o history.o ubus.o
 
 all: connstats
 
@@ -18,13 +18,18 @@ connstats: $(OBJS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(STD) $(WARN) -c -o $@ $<
 
 # Host-side unit tests (host gcc, no cross libs): DNS reply parser and tables.
-test: test_dnsparse test_store
+test: test_dnsparse test_store test_ident
 	./test_dnsparse
 	./test_store
+	./test_ident
 
 test_store: test_store.c store.c history.c store.h history.h connstats.h dnsmap.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		$(STD) $(WARN) -o $@ test_store.c store.c history.c -lz
+
+test_ident: test_ident.c ident.c store.c ident.h store.h connstats.h neigh.h dnsmap.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_ident.c ident.c store.c -lz
 
 test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -33,6 +38,6 @@ test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
 
 
 clean:
-	rm -f connstats test_dnsparse test_store *.o
+	rm -f connstats test_dnsparse test_store test_ident *.o
 
 .PHONY: all test clean

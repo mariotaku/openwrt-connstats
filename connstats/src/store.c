@@ -13,6 +13,7 @@
 #include "store.h"
 
 struct table store_today;
+unsigned long store_stat_relabelled, store_stat_merged;
 
 struct table *
 store_main(void)
@@ -202,6 +203,7 @@ store_get(struct table *t, uint64_t id, uint32_t ip, time_t now, bool *created)
 
 	d->id = id;
 	d->ip = ip;
+	d->tracked = (t == &store_today);
 	d->first = d->last = now;
 	t->devs[t->ndev++] = d;
 
@@ -222,6 +224,280 @@ label_hash(const char *s, uint8_t proto, uint16_t port)
 	}
 
 	return h;
+}
+
+static uint32_t label_hash(const char *s, uint8_t proto, uint16_t port);
+static void sanitize(char *dst, size_t len, const char *src);
+static void add_ip(struct dest *e, uint32_t ip);
+/* ---- bare-IP rows: index and relabelling ---------------------------- */
+
+/* A hint set of (device id, remote IP) pairs for which the device has, or
+ * had, a row labelled with the bare address. Keyed by the remote IP so that
+ * a DNS answer finds the candidate devices in one hash probe. Entries are
+ * removed when consumed; stale ones (row evicted, device gone) are harmless,
+ * they only cost one failed row scan, and the sweep rebuilds the set when it
+ * has grown well past the number of bare rows that really exist. */
+
+#define BARE_BUCKETS	2048
+#define BARE_MAX	65536
+
+struct bare {
+	struct bare *next;
+	uint64_t devid;
+	uint32_t rip;
+};
+
+static struct bare *bare_tab[BARE_BUCKETS];
+static size_t bare_n;
+
+static struct bare **
+bare_bucket(uint32_t rip)
+{
+	return &bare_tab[(rip * 2654435761u) >> 21 & (BARE_BUCKETS - 1)];
+}
+
+size_t
+store_bare_index_count(void)
+{
+	return bare_n;
+}
+
+static void
+bare_note(uint64_t devid, uint32_t rip)
+{
+	struct bare **head = bare_bucket(rip), *b;
+
+	for (b = *head; b; b = b->next)
+		if (b->rip == rip && b->devid == devid)
+			return;
+
+	if (bare_n >= BARE_MAX)
+		return;
+
+	b = malloc(sizeof(*b));
+	if (!b)
+		return;
+
+	b->devid = devid;
+	b->rip = rip;
+	b->next = *head;
+	*head = b;
+	bare_n++;
+}
+
+static void
+bare_del(uint64_t devid, uint32_t rip)
+{
+	struct bare **pp = bare_bucket(rip), *b;
+
+	for (; (b = *pp); pp = &b->next) {
+		if (b->rip == rip && b->devid == devid) {
+			*pp = b->next;
+			free(b);
+			bare_n--;
+			return;
+		}
+	}
+}
+
+static void
+bare_clear(void)
+{
+	size_t i;
+
+	for (i = 0; i < BARE_BUCKETS; i++) {
+		while (bare_tab[i]) {
+			struct bare *b = bare_tab[i];
+
+			bare_tab[i] = b->next;
+			free(b);
+		}
+	}
+
+	bare_n = 0;
+}
+
+/* a label that is a dotted quad: a destination that never got a name */
+static bool
+label_ip(const char *l, uint32_t *ip)
+{
+	struct in_addr a;
+
+	if (l[0] < '0' || l[0] > '9' || strlen(l) > 15)
+		return false;
+
+	if (inet_pton(AF_INET, l, &a) != 1)
+		return false;
+
+	*ip = ntohl(a.s_addr);
+	return true;
+}
+
+static void
+dest_merge(struct dest *e, const struct dest *o)
+{
+	int k;
+
+	e->conns += o->conns;
+	e->bytes_out += o->bytes_out;
+	e->bytes_in += o->bytes_in;
+
+	if (o->first < e->first)
+		e->first = o->first;
+	if (o->last > e->last)
+		e->last = o->last;
+
+	for (k = 0; k < o->nips; k++)
+		add_ip(e, o->ips[k]);
+}
+
+
+/* rename every row of d labelled `from` to `to`; returns rows touched */
+static int
+relabel_dev(struct device *d, const char *from, const char *to)
+{
+	uint32_t h;
+	int i, j, n = 0;
+
+	if (!strcmp(from, to))
+		return 0;
+
+	for (i = 0; i < d->ndest; ) {
+		struct dest *e = &d->dest[i];
+
+		if (strcmp(e->label, from)) {
+			i++;
+			continue;
+		}
+
+		h = label_hash(to, e->proto, e->port);
+
+		for (j = 0; j < d->ndest; j++) {
+			struct dest *o = &d->dest[j];
+
+			if (j != i && o->hash == h && o->proto == e->proto &&
+			    o->port == e->port && !strcmp(o->label, to))
+				break;
+		}
+
+		if (j < d->ndest) {
+			dest_merge(&d->dest[j], e);
+			d->dest[i] = d->dest[--d->ndest];
+			store_stat_merged++;
+		}
+		else {
+			snprintf(e->label, sizeof(e->label), "%s", to);
+			e->hash = h;
+			i++;
+		}
+
+		n++;
+	}
+
+	store_stat_relabelled += n;
+	return n;
+}
+
+int
+store_relabel_ip(uint32_t client, uint32_t rip, const char *name)
+{
+	struct bare **pp = bare_bucket(rip), *b;
+	char from[INET_ADDRSTRLEN], to[LABEL_MAX];
+	struct in_addr a = { .s_addr = htonl(rip) };
+	int n = 0;
+
+	/* nothing indexed for this address: the common case */
+	for (b = *pp; b && b->rip != rip; b = b->next)
+		;
+
+	if (!b)
+		return 0;
+
+	inet_ntop(AF_INET, &a, from, sizeof(from));
+	sanitize(to, sizeof(to), name);
+
+	while ((b = *pp)) {
+		struct device *d;
+
+		if (b->rip != rip) {
+			pp = &b->next;
+			continue;
+		}
+
+		d = store_find(&store_today, b->devid);
+
+		/* the same address looked up by another client: not this row */
+		if (d && d->ip != client) {
+			pp = &b->next;
+			continue;
+		}
+
+		if (d)
+			n += relabel_dev(d, from, to);
+
+		*pp = b->next;
+		free(b);
+		bare_n--;
+	}
+
+	return n;
+}
+
+int
+store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
+{
+	size_t bare = 0;
+	int i, j, n = 0;
+
+	for (i = 0; i < t->ndev; i++) {
+		struct device *d = t->devs[i];
+
+		for (j = 0; j < d->ndest; j++) {
+			char from[LABEL_MAX];
+			const char *name;
+			uint32_t rip;
+
+			if (!label_ip(d->dest[j].label, &rip))
+				continue;
+
+			name = lookup(d->ip, rip, ctx);
+			if (!name) {
+				bare++;
+				continue;
+			}
+
+			/* relabel_dev may move rows: copy the label, rescan the device */
+			snprintf(from, sizeof(from), "%s", d->dest[j].label);
+			{
+				char to[LABEL_MAX];
+				int before = d->ndest;
+
+				sanitize(to, sizeof(to), name);
+				n += relabel_dev(d, from, to);
+
+				if (d->ndest != before)
+					j = -1;
+			}
+
+			if (d->tracked)
+				bare_del(d->id, rip);
+		}
+	}
+
+	if (t == &store_today && bare_n > 2 * bare + 64) {
+		bare_clear();
+
+		for (i = 0; i < t->ndev; i++) {
+			for (j = 0; j < t->devs[i]->ndest; j++) {
+				uint32_t rip;
+
+				if (label_ip(t->devs[i]->dest[j].label, &rip))
+					bare_note(t->devs[i]->id, rip);
+			}
+		}
+	}
+
+	return n;
 }
 
 static int
@@ -288,6 +564,13 @@ dest_slot(struct device *d, const char *label, uint8_t proto, uint16_t port, tim
 	e->proto = proto;
 	e->port = port;
 	e->first = e->last = now;
+
+	if (d->tracked) {
+		uint32_t rip;
+
+		if (label_ip(label, &rip))
+			bare_note(d->id, rip);
+	}
 
 	return e;
 }
@@ -416,6 +699,9 @@ store_reset(struct table *t, bool all, uint64_t id)
 {
 	int i;
 
+	if (all && t == &store_today)
+		bare_clear();
+
 	for (i = 0; i < t->ndev; ) {
 		if (all || t->devs[i]->id == id) {
 			dev_free(t->devs[i]);
@@ -496,7 +782,12 @@ dump_table(const struct table *t, const char *day, emit_fn emit, void *ctx)
 		const struct device *d = t->devs[i];
 
 		store_id_str(d->id, id, sizeof(id));
-		snprintf(line, sizeof(line), "D %s %u %s %llu %llu %llu %lld %lld %u %s %s %s\n",
+		char via[32] = "-";
+
+		if (d->via)
+			store_id_str(d->via, via, sizeof(via));
+
+		snprintf(line, sizeof(line), "D %s %u %s %llu %llu %llu %lld %lld %u %s %s %s %s\n",
 		         id, d->ip, d->hostname[0] ? d->hostname : "-",
 		         (unsigned long long)d->conns,
 		         (unsigned long long)d->bytes_out,
@@ -504,7 +795,7 @@ dump_table(const struct table *t, const char *day, emit_fn emit, void *ctx)
 		         (long long)d->first, (long long)d->last, d->bypass,
 		         d->reason[0][0] ? d->reason[0] : "-",
 		         d->reason[1][0] ? d->reason[1] : "-",
-		         d->reason[2][0] ? d->reason[2] : "-");
+		         d->reason[2][0] ? d->reason[2] : "-", via);
 		if ((err = emit(ctx, line)))
 			return err;
 
@@ -561,7 +852,7 @@ struct pstate {
 static void
 parse_line(struct table *t, struct pstate *ps, const char *line)
 {
-	char a[64], c[64], label[LABEL_MAX], ipb[3][40], host[64];
+	char a[64], c[64], label[LABEL_MAX], ipb[3][40], host[64], viab[40] = "-";
 	unsigned long long n1, n2, n3;
 	long long t1, t2;
 	unsigned int u1, u2, u3;
@@ -572,13 +863,18 @@ parse_line(struct table *t, struct pstate *ps, const char *line)
 
 		ps->d = NULL;
 
-		if (sscanf(line, "D %31s %u %63s %llu %llu %llu %lld %lld %u %39s %39s %39s",
+		uint64_t via = 0;
+
+		if (sscanf(line, "D %31s %u %63s %llu %llu %llu %lld %lld %u %39s %39s %39s %39s",
 		           a, &u1, host, &n1, &n2, &n3, &t1, &t2, &u2,
-		           ipb[0], ipb[1], ipb[2]) != 12)
+		           ipb[0], ipb[1], ipb[2], viab) < 12)
 			return;
 
 		if (!store_id_parse(a, &id) || !cs_selected(id))
 			return;
+
+		if (strcmp(viab, "-") && store_id_parse(viab, &via) && (via & ID_IPFLAG))
+			via = 0;
 
 		d = store_get(t, id, 0, (time_t)t2, NULL);
 		if (!d)
@@ -590,6 +886,8 @@ parse_line(struct table *t, struct pstate *ps, const char *line)
 			d->last = t2;
 		if (u1 && d->last <= t2)
 			d->ip = u1;
+		if (via && (!d->via || d->last <= t2))
+			d->via = via;
 		if (!d->hostname[0] || d->last <= t2)
 			snprintf(d->hostname, sizeof(d->hostname), "%s", dash(host));
 		d->conns += n1;

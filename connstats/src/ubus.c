@@ -12,6 +12,7 @@
 #include "connstats.h"
 #include "dnsmap.h"
 #include "store.h"
+#include "ident.h"
 #include "history.h"
 
 extern struct ubus_context *cs_ubus_ctx;
@@ -98,6 +99,9 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u64(&b, "flows", cs_stat_flows);
 	blobmsg_add_u64(&b, "nflog_packets", cs_stat_nflog_pkts);
 	blobmsg_add_u64(&b, "dns_answers", cs_stat_dns_answers);
+	blobmsg_add_u64(&b, "relabelled_rows", store_stat_relabelled);
+	blobmsg_add_u64(&b, "relabel_merged_rows", store_stat_merged);
+	blobmsg_add_u32(&b, "bare_ip_index", store_bare_index_count());
 	blobmsg_add_u32(&b, "nflog_group", cfg.nflog_group);
 	blobmsg_add_u32(&b, "max_devices", cfg.max_devices);
 	blobmsg_add_u32(&b, "max_dest_per_device", cfg.max_dest);
@@ -162,6 +166,16 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 
 		if (d->ip)
 			add_ip(&b, "ip", d->ip);
+
+		if (d->via) {
+			const char *vh = ident_via_hostname(d->via);
+			char vs[32];
+
+			store_id_str(d->via, vs, sizeof(vs));
+			blobmsg_add_string(&b, "via_mac", vs);
+			if (vh)
+				blobmsg_add_string(&b, "via_hostname", vh);
+		}
 
 		blobmsg_add_string(&b, "hostname", d->hostname);
 		blobmsg_add_u64(&b, "conns", d->conns);
