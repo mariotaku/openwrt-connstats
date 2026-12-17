@@ -28,6 +28,17 @@ void ident_poll(void);
 /* hostname of the lease owned by this MAC id, or NULL */
 const char *ident_hostname(uint64_t id);
 
+/* Static hosts (dhcp config "host" sections). `macs` is one MAC or several
+ * separated by spaces or commas (at most four are kept), `ip` is optional;
+ * an entry with neither is ignored, as is one without a name. */
+void ident_hosts_clear(void);
+void ident_host_add(const char *name, const char *macs, const char *ip);
+
+/* Name for a device: the static host matching its MAC, else its address,
+ * else the lease hostname (a static name wins, as in dnsmasq); NULL if none.
+ * `ip` is host order, 0 if unknown. */
+const char *ident_name(uint64_t id, uint32_t ip);
+
 /* hostname for a via MAC: the lease that owns it, else the only lease
  * sharing its first five bytes (multi-BSSID radios), else NULL */
 const char *ident_via_hostname(uint64_t via);

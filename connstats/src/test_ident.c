@@ -220,6 +220,62 @@ static void test_lease_path(void)
 	unlink(other);
 }
 
+static void test_static_hosts(void)
+{
+	uint64_t id, via;
+
+	write_leases("9999 02:00:00:00:f0:01 10.0.0.60 leasename *\n"
+	             "9999 02:00:00:00:f0:02 10.0.0.61 * *\n"
+	             "9999 02:00:00:00:f0:03 10.0.0.62 other *\n", 5000);
+	ident_hosts_clear();
+
+	/* single mac, upper case */
+	ident_host_add("single", "02:00:00:00:F1:01", NULL);
+	/* several macs in one string (space separated, as a UCI list is joined) */
+	ident_host_add("multi", "02:00:00:00:f2:01 02:00:00:00:f2:02 ", "10.0.0.90");
+	/* IP only */
+	ident_host_add("iponly", NULL, "10.0.0.70");
+	ident_host_add("iponly2", "", "10.0.0.71");
+	/* no name, or nothing to match: skipped */
+	ident_host_add(NULL, "02:00:00:00:f3:01", NULL);
+	ident_host_add("", "02:00:00:00:f3:01", NULL);
+	ident_host_add("nomatch", "not-a-mac", "bad-ip");
+	/* beats the lease name, by MAC and by IP */
+	ident_host_add("static-a", "02:00:00:00:f0:01", NULL);
+	ident_host_add("static-b", NULL, "10.0.0.62");
+	/* a lease hostname of * means none */
+	ident_host_add("named-star", "02:00:00:00:f0:02", NULL);
+
+	CHECK(!strcmp(ident_name(MAC(0xf1, 0x01), 0), "single"));
+	CHECK(!strcmp(ident_name(MAC(0xf2, 0x01), 0), "multi"));
+	CHECK(!strcmp(ident_name(MAC(0xf2, 0x02), 0), "multi"));
+	CHECK(ident_name(MAC(0xf2, 0x03), 0) == NULL);
+	CHECK(!strcmp(ident_name(MAC(0xf9, 0x09), IP(70)), "iponly"));
+	CHECK(!strcmp(ident_name(MAC(0xf9, 0x09), IP(71)), "iponly2"));
+	CHECK(!strcmp(ident_name(ID_IPFLAG | IP(70), IP(70)), "iponly"));
+	CHECK(!strcmp(ident_name(MAC(0xf2, 0x03), IP(90)), "multi"));
+	CHECK(ident_name(MAC(0xf3, 0x01), 0) == NULL);
+	CHECK(ident_name(MAC(0xf9, 0x09), IP(72)) == NULL);
+	CHECK(ident_name(MAC(0xf9, 0x09), 0) == NULL);
+
+	/* priority over the lease name */
+	ident_poll();
+	id = ident_resolve(IP(60), &via);
+	CHECK(id == MAC(0xf0, 0x01));
+	CHECK(!strcmp(ident_hostname(id), "leasename"));
+	CHECK(!strcmp(ident_name(id, IP(60)), "static-a"));
+	id = ident_resolve(IP(62), &via);
+	CHECK(!strcmp(ident_hostname(id), "other"));
+	CHECK(!strcmp(ident_name(id, IP(62)), "static-b"));
+	/* the lease name stands where no static host matches */
+	ident_hosts_clear();
+	CHECK(!strcmp(ident_name(MAC(0xf0, 0x01), IP(60)), "leasename"));
+	CHECK(ident_name(MAC(0xf0, 0x02), IP(61)) == NULL);
+	ident_host_add("named-star", "02:00:00:00:f0:02", NULL);
+	CHECK(!strcmp(ident_name(MAC(0xf0, 0x02), IP(61)), "named-star"));
+	ident_hosts_clear();
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -232,6 +288,7 @@ int main(void)
 	test_identity();
 	test_changes();
 	test_lease_path();
+	test_static_hosts();
 
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd))

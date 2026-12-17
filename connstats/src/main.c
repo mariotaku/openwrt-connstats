@@ -143,11 +143,12 @@ cs_selected(uint64_t id)
 
 /* ---- DHCP leases ---------------------------------------------------- */
 
-/* hostnames come from the lease file, read by ident.c */
+/* Hostnames: a static host entry of /etc/config/dhcp, else the lease file;
+ * both are held by ident.c */
 static void
 apply_hostname(struct device *d)
 {
-	const char *h = ident_hostname(d->id);
+	const char *h = ident_name(d->id, d->ip);
 
 	if (h)
 		snprintf(d->hostname, sizeof(d->hostname), "%s", h);
@@ -355,6 +356,83 @@ add_sel(const char *s)
 		cfg.sel[cfg.n_sel++] = id;
 }
 
+#define DHCP_CONFIG "/etc/config/dhcp"
+
+static struct stat hosts_sig;
+static bool hosts_sig_valid;
+
+static void
+hosts_stat(void)
+{
+	hosts_sig_valid = stat(DHCP_CONFIG, &hosts_sig) == 0;
+}
+
+/* the "host" sections of an already loaded dhcp package */
+static void
+hosts_load(struct uci_context *u, struct uci_package *pkg)
+{
+	struct uci_element *e, *m;
+
+	ident_hosts_clear();
+
+	uci_foreach_element(&pkg->sections, e) {
+		struct uci_section *c = uci_to_section(e);
+		const char *name, *ip;
+		struct uci_option *o;
+		char macs[160] = "";
+
+		if (strcmp(c->type, "host"))
+			continue;
+
+		name = uci_lookup_option_string(u, c, "name");
+		ip = uci_lookup_option_string(u, c, "ip");
+		o = uci_lookup_option(u, c, "mac");
+
+		if (o && o->type == UCI_TYPE_LIST) {
+			uci_foreach_element(&o->v.list, m) {
+				size_t n = strlen(macs);
+
+				snprintf(macs + n, sizeof(macs) - n, "%s ", m->name);
+			}
+		}
+		else if (o && o->type == UCI_TYPE_STRING) {
+			snprintf(macs, sizeof(macs), "%s", o->v.string);
+		}
+
+		ident_host_add(name, macs, ip);
+	}
+}
+
+/* Re-read the static hosts when /etc/config/dhcp changed. True if it did. */
+static bool
+hosts_poll(void)
+{
+	struct stat st;
+	struct uci_context *u;
+	struct uci_package *pkg = NULL;
+	bool ok = stat(DHCP_CONFIG, &st) == 0;
+
+	if (ok == hosts_sig_valid && (!ok ||
+	    (st.st_mtim.tv_sec == hosts_sig.st_mtim.tv_sec &&
+	     st.st_mtim.tv_nsec == hosts_sig.st_mtim.tv_nsec &&
+	     st.st_size == hosts_sig.st_size && st.st_ino == hosts_sig.st_ino)))
+		return false;
+
+	hosts_sig = st;
+	hosts_sig_valid = ok;
+
+	u = uci_alloc_context();
+	if (!u)
+		return false;
+
+	ident_hosts_clear();
+	if (!uci_load(u, "dhcp", &pkg))
+		hosts_load(u, pkg);
+
+	uci_free_context(u);
+	return true;
+}
+
 static int
 cfg_load(void)
 {
@@ -475,8 +553,13 @@ cfg_load(void)
 		doh_add(o->v.string);
 	}
 
-	/* dnsmasq's lease file: leasefile of the first dnsmasq section */
+	/* dnsmasq's lease file: leasefile of the first dnsmasq section; the
+	 * static hosts come from the same package */
+	hosts_stat();
+	ident_hosts_clear();
 	if (!uci_load(u, "dhcp", &pkg)) {
+		hosts_load(u, pkg);
+
 		uci_foreach_element(&pkg->sections, e) {
 			struct uci_section *c = uci_to_section(e);
 
@@ -531,6 +614,7 @@ refresh_cb(struct uloop_timeout *t)
 		cs_stat_ct_dumps++;
 
 	ident_poll();
+	hosts_poll();
 	leases_apply();
 	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 
@@ -604,6 +688,7 @@ midnight_cb(struct uloop_timeout *t)
 {
 	ct_dump();
 	ident_poll();
+	hosts_poll();
 	leases_apply();
 	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 	close_day(cur_day);

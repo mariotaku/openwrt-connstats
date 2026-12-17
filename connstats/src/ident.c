@@ -37,6 +37,16 @@ static size_t macs_cap;
 static struct lease *leases;
 static size_t n_leases, cap_leases;
 
+struct shost {
+	char name[64];
+	uint64_t mac[4];
+	unsigned int nmac;
+	uint32_t ip;		/* 0: none */
+};
+
+static struct shost *shosts;
+static size_t n_shosts, cap_shosts;
+
 static char lease_path[160] = CS_LEASE_FILE;
 static bool lease_sig_valid;
 static struct stat lease_sig;
@@ -154,6 +164,90 @@ mac_id(const uint8_t *m)
 	return id;
 }
 
+static void
+clean_name(char *host)
+{
+	unsigned int i;
+
+	for (i = 0; host[i]; i++)
+		if ((unsigned char)host[i] <= 0x20 || (unsigned char)host[i] >= 0x7f ||
+		    host[i] == '"' || host[i] == '\\')
+			host[i] = '_';
+}
+
+/* ---- static hosts (dhcp "host" sections) ---------------------------- */
+
+void
+ident_hosts_clear(void)
+{
+	n_shosts = 0;
+}
+
+void
+ident_host_add(const char *name, const char *macs, const char *ip)
+{
+	struct shost *h;
+	char buf[160], *tok, *save = NULL;
+	uint64_t id;
+
+	if (!name || !name[0])
+		return;
+
+	if (n_shosts >= cap_shosts) {
+		size_t cap = cap_shosts ? cap_shosts * 2 : 16;
+		struct shost *n = realloc(shosts, cap * sizeof(*n));
+
+		if (!n)
+			return;
+
+		shosts = n;
+		cap_shosts = cap;
+	}
+
+	h = &shosts[n_shosts];
+	memset(h, 0, sizeof(*h));
+	snprintf(h->name, sizeof(h->name), "%s", name);
+	clean_name(h->name);
+
+	if (macs) {
+		snprintf(buf, sizeof(buf), "%s", macs);
+		for (tok = strtok_r(buf, " \t,", &save); tok; tok = strtok_r(NULL, " \t,", &save)) {
+			if (h->nmac < 4 && store_id_parse(tok, &id) && !(id & ID_IPFLAG))
+				h->mac[h->nmac++] = id;
+		}
+	}
+
+	if (ip && store_id_parse(ip, &id) && (id & ID_IPFLAG))
+		h->ip = (uint32_t)id;
+
+	/* nothing to match on */
+	if (!h->nmac && !h->ip)
+		return;
+
+	n_shosts++;
+}
+
+/* name of the static host for this MAC, else for this address */
+static const char *
+shost_name(uint64_t id, uint32_t ip)
+{
+	size_t i;
+	unsigned int j;
+
+	if (!(id & ID_IPFLAG))
+		for (i = 0; i < n_shosts; i++)
+			for (j = 0; j < shosts[i].nmac; j++)
+				if (shosts[i].mac[j] == id)
+					return shosts[i].name;
+
+	if (ip)
+		for (i = 0; i < n_shosts; i++)
+			if (shosts[i].ip == ip)
+				return shosts[i].name;
+
+	return NULL;
+}
+
 /* ---- leases --------------------------------------------------------- */
 
 static void
@@ -172,7 +266,6 @@ leases_load(void)
 	while (fgets(line, sizeof(line), f)) {
 		struct lease *l;
 		uint64_t id, a;
-		unsigned int i;
 
 		if (sscanf(line, "%lu %31s %31s %63s", &exp, mac, ip, host) != 4)
 			continue;
@@ -199,11 +292,7 @@ leases_load(void)
 		if (!strcmp(host, "*"))
 			host[0] = 0;
 
-		for (i = 0; host[i]; i++)
-			if ((unsigned char)host[i] <= 0x20 || (unsigned char)host[i] >= 0x7f ||
-			    host[i] == '"' || host[i] == '\\')
-				host[i] = '_';
-
+		clean_name(host);
 		snprintf(l->host, sizeof(l->host), "%s", host);
 	}
 
@@ -369,11 +458,22 @@ ident_hostname(uint64_t id)
 }
 
 const char *
+ident_name(uint64_t id, uint32_t ip)
+{
+	const char *h = shost_name(id, ip);
+
+	return h ? h : ident_hostname(id);
+}
+
+const char *
 ident_via_hostname(uint64_t via)
 {
-	const char *near = NULL;
+	const char *near = shost_name(via, 0);
 	size_t i;
 	int nnear = 0;
+
+	if (near)
+		return near;
 
 	for (i = 0; i < n_leases; i++)
 		if (leases[i].id == via && leases[i].host[0])
