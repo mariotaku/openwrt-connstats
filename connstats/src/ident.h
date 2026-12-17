@@ -34,10 +34,29 @@ const char *ident_hostname(uint64_t id);
 void ident_hosts_clear(void);
 void ident_host_add(const char *name, const char *macs, const char *ip);
 
-/* Name for a device: the static host matching its MAC, else its address,
- * else the lease hostname (a static name wins, as in dnsmasq); NULL if none.
- * `ip` is host order, 0 if unknown. */
+/* User aliases (connstats "alias" sections): `mac` is the identity MAC. The
+ * name is cleaned (UTF-8 kept, control characters replaced, cut to 63 bytes
+ * at a character boundary); an unparsable MAC or an empty name is ignored,
+ * a later entry for the same MAC replaces the earlier one, and at most
+ * CS_MAX_ALIASES are kept. */
+#define CS_MAX_ALIASES 256
+void ident_aliases_clear(void);
+void ident_alias_add(const char *mac, const char *name);
+
+/* the alias of this MAC id, or NULL */
+const char *ident_alias(uint64_t id);
+
+/* Name for a device: the user alias, else the static host matching its MAC,
+ * else its address, else the lease hostname (a static name wins over the
+ * lease, as in dnsmasq); NULL if none. `ip` is host order, 0 if unknown. */
 const char *ident_name(uint64_t id, uint32_t ip);
+
+/* same, and `*src` is "alias", "static", "lease" or NULL */
+const char *ident_name_src(uint64_t id, uint32_t ip, const char **src);
+
+/* the name without the alias (static host, else lease): what is stored in the
+ * device row, so that a removed alias never leaves a stale name behind */
+const char *ident_dhcp_name(uint64_t id, uint32_t ip);
 
 /* hostname for a via MAC: the lease that owns it, else the only lease
  * sharing its first five bytes (multi-BSSID radios), else NULL */

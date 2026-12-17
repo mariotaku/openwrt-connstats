@@ -47,6 +47,14 @@ struct shost {
 static struct shost *shosts;
 static size_t n_shosts, cap_shosts;
 
+struct alias {
+	uint64_t mac;
+	char name[64];
+};
+
+static struct alias *aliases;
+static size_t n_aliases, cap_aliases;
+
 static char lease_path[160] = CS_LEASE_FILE;
 static bool lease_sig_valid;
 static struct stat lease_sig;
@@ -225,6 +233,118 @@ ident_host_add(const char *name, const char *macs, const char *ip)
 		return;
 
 	n_shosts++;
+}
+
+/* ---- user aliases (connstats "alias" sections) ---------------------- */
+
+void
+ident_aliases_clear(void)
+{
+	n_aliases = 0;
+}
+
+/* Keep printable text, UTF-8 included: control characters, DEL, quote and
+ * backslash become '_', an invalid UTF-8 sequence is replaced byte by byte,
+ * the result is cut at a character boundary to fit `len` and trimmed of
+ * surrounding blanks. */
+static void
+clean_alias(char *dst, size_t len, const char *src)
+{
+	size_t o = 0, i = 0, n;
+	unsigned char c;
+
+	while (src[i] == ' ' || src[i] == '\t')
+		i++;
+
+	while ((c = src[i])) {
+		n = 1;
+
+		if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
+			c = '_';
+		}
+		else if (c >= 0x80) {
+			unsigned char c1 = src[i + 1], c2 = c1 ? src[i + 2] : 0, c3 = c2 ? src[i + 3] : 0;
+
+			if (c >= 0xc2 && c <= 0xdf && (c1 & 0xc0) == 0x80)
+				n = 2;
+			else if (c >= 0xe0 && c <= 0xef && (c1 & 0xc0) == 0x80 && (c2 & 0xc0) == 0x80 &&
+			         !(c == 0xe0 && c1 < 0xa0) && !(c == 0xed && c1 >= 0xa0))
+				n = 3;
+			else if (c >= 0xf0 && c <= 0xf4 && (c1 & 0xc0) == 0x80 && (c2 & 0xc0) == 0x80 &&
+			         (c3 & 0xc0) == 0x80 && !(c == 0xf0 && c1 < 0x90) && !(c == 0xf4 && c1 >= 0x90))
+				n = 4;
+			else
+				c = '_';
+		}
+
+		if (o + n > len - 1)
+			break;
+
+		if (n == 1)
+			dst[o++] = c;
+		else
+			memcpy(dst + o, src + i, n), o += n;
+
+		i += n;
+	}
+
+	while (o && dst[o - 1] == ' ')
+		o--;
+
+	dst[o] = 0;
+}
+
+void
+ident_alias_add(const char *mac, const char *name)
+{
+	struct alias a;
+	uint64_t id;
+	size_t i;
+
+	if (!mac || !name || !store_id_parse(mac, &id) || (id & ID_IPFLAG))
+		return;
+
+	a.mac = id;
+	clean_alias(a.name, sizeof(a.name), name);
+	if (!a.name[0])
+		return;
+
+	/* the last section for a MAC wins */
+	for (i = 0; i < n_aliases; i++) {
+		if (aliases[i].mac == id) {
+			aliases[i] = a;
+			return;
+		}
+	}
+
+	if (n_aliases >= CS_MAX_ALIASES)
+		return;
+
+	if (n_aliases >= cap_aliases) {
+		size_t cap = cap_aliases ? cap_aliases * 2 : 16;
+		struct alias *n = realloc(aliases, cap * sizeof(*n));
+
+		if (!n)
+			return;
+
+		aliases = n;
+		cap_aliases = cap;
+	}
+
+	aliases[n_aliases++] = a;
+}
+
+const char *
+ident_alias(uint64_t id)
+{
+	size_t i;
+
+	if (!(id & ID_IPFLAG))
+		for (i = 0; i < n_aliases; i++)
+			if (aliases[i].mac == id)
+				return aliases[i].name;
+
+	return NULL;
 }
 
 /* name of the static host for this MAC, else for this address */
@@ -514,11 +634,40 @@ ident_hostname(uint64_t id)
 }
 
 const char *
-ident_name(uint64_t id, uint32_t ip)
+ident_dhcp_name(uint64_t id, uint32_t ip)
 {
 	const char *h = shost_name(id, ip);
 
 	return h ? h : ident_hostname(id);
+}
+
+const char *
+ident_name_src(uint64_t id, uint32_t ip, const char **src)
+{
+	const char *h = ident_alias(id);
+
+	if (h) {
+		*src = "alias";
+		return h;
+	}
+
+	h = shost_name(id, ip);
+	if (h) {
+		*src = "static";
+		return h;
+	}
+
+	h = ident_hostname(id);
+	*src = h ? "lease" : NULL;
+	return h;
+}
+
+const char *
+ident_name(uint64_t id, uint32_t ip)
+{
+	const char *src;
+
+	return ident_name_src(id, ip, &src);
 }
 
 const char *

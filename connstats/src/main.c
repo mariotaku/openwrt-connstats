@@ -145,11 +145,12 @@ cs_selected(uint64_t id)
 /* ---- DHCP leases ---------------------------------------------------- */
 
 /* Hostnames: a static host entry of /etc/config/dhcp, else the lease file;
- * both are held by ident.c */
+ * both are held by ident.c. A user alias is not stored in the row: ubus looks
+ * it up when it answers, so a changed or removed alias takes effect at once. */
 static void
 apply_hostname(struct device *d)
 {
-	const char *h = ident_name(d->id, d->ip);
+	const char *h = ident_dhcp_name(d->id, d->ip);
 
 	if (h)
 		snprintf(d->hostname, sizeof(d->hostname), "%s", h);
@@ -450,7 +451,7 @@ static int
 cfg_load(void)
 {
 	struct uci_context *u = uci_alloc_context();
-	struct uci_package *pkg = NULL;
+	struct uci_package *pkg = NULL, *cpkg;
 	struct uci_section *s = NULL;
 	struct uci_element *e;
 	struct uci_option *o;
@@ -478,6 +479,7 @@ cfg_load(void)
 		return -ENOENT;
 	}
 
+	cpkg = pkg;
 	s = uci_lookup_section(u, pkg, "main");
 
 	if (!s) {
@@ -587,6 +589,15 @@ cfg_load(void)
 	}
 
 	ident_set_lease_path(ident_pick_lease_path(cfg.lease_file, cfg.dnsmasq_lease));
+
+	ident_aliases_clear();
+	uci_foreach_element(&cpkg->sections, e) {
+		struct uci_section *c = uci_to_section(e);
+
+		if (!strcmp(c->type, "alias"))
+			ident_alias_add(uci_lookup_option_string(u, c, "mac"),
+			                uci_lookup_option_string(u, c, "name"));
+	}
 
 	uci_free_context(u);
 	return 0;

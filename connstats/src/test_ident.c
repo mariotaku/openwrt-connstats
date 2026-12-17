@@ -327,6 +327,118 @@ static void test_static_hosts(void)
 	ident_hosts_clear();
 }
 
+static void test_aliases(void)
+{
+	const char *src;
+	char big[400], exp[64];
+	uint64_t id;
+	int i;
+
+	write_leases("9999 02:00:00:00:a1:01 10.0.0.80 leasehost *\n"
+	             "9999 02:00:00:00:a1:02 10.0.0.81 other *\n", 6000);
+	ident_hosts_clear();
+	ident_aliases_clear();
+	ident_host_add("statichost", "02:00:00:00:a1:01", NULL);
+	arp_set(80, 0xa1, 0x01);
+	arp_set(81, 0xa1, 0x02);
+	ident_poll();
+	(void)ident_resolve(IP(80), &id);
+	(void)ident_resolve(IP(81), &id);
+
+	/* no alias: static beats lease; second device has the lease name */
+	CHECK(!strcmp(ident_name_src(MAC(0xa1, 0x01), IP(80), &src), "statichost"));
+	CHECK(!strcmp(src, "static"));
+	CHECK(!strcmp(ident_name_src(MAC(0xa1, 0x02), IP(81), &src), "other"));
+	CHECK(!strcmp(src, "lease"));
+	CHECK(ident_name_src(MAC(0xa1, 0x09), 0, &src) == NULL && src == NULL);
+	CHECK(ident_alias(MAC(0xa1, 0x01)) == NULL);
+
+	/* alias beats static and lease; MAC match ignores case */
+	ident_alias_add("02:00:00:00:A1:01", "Living room AC");
+	ident_alias_add("02:00:00:00:a1:02", "Hall light");
+	CHECK(!strcmp(ident_name_src(MAC(0xa1, 0x01), IP(80), &src), "Living room AC"));
+	CHECK(!strcmp(src, "alias"));
+	CHECK(!strcmp(ident_name(MAC(0xa1, 0x02), IP(81)), "Hall light"));
+	CHECK(!strcmp(ident_alias(MAC(0xa1, 0x01)), "Living room AC"));
+	/* the stored name never carries the alias */
+	CHECK(!strcmp(ident_dhcp_name(MAC(0xa1, 0x01), IP(80)), "statichost"));
+	CHECK(!strcmp(ident_dhcp_name(MAC(0xa1, 0x02), IP(81)), "other"));
+	/* an alias also names a device nothing else knows */
+	ident_alias_add("02:00:00:00:a1:09", "Unknown box");
+	CHECK(!strcmp(ident_name(MAC(0xa1, 0x09), 0), "Unknown box"));
+	/* an address-keyed device has no MAC to match */
+	CHECK(ident_alias(ID_IPFLAG | IP(80)) == NULL);
+
+	/* a later section for the same MAC replaces the earlier one */
+	ident_alias_add("02:00:00:00:a1:09", "Renamed box");
+	CHECK(!strcmp(ident_name(MAC(0xa1, 0x09), 0), "Renamed box"));
+
+	/* reload without the aliases: fall back, nothing stale */
+	ident_aliases_clear();
+	CHECK(!strcmp(ident_name_src(MAC(0xa1, 0x01), IP(80), &src), "statichost"));
+	CHECK(!strcmp(src, "static"));
+	CHECK(!strcmp(ident_name_src(MAC(0xa1, 0x02), IP(81), &src), "other"));
+	CHECK(!strcmp(src, "lease"));
+	CHECK(ident_name_src(MAC(0xa1, 0x09), 0, &src) == NULL && src == NULL);
+
+	/* bad input ignored */
+	ident_alias_add("not-a-mac", "x");
+	ident_alias_add("10.0.0.5", "x");
+	ident_alias_add("02:00:00:00:a1:01", "");
+	ident_alias_add("02:00:00:00:a1:01", "   ");
+	ident_alias_add("02:00:00:00:a1:01", NULL);
+	ident_alias_add(NULL, "x");
+	CHECK(ident_alias(MAC(0xa1, 0x01)) == NULL);
+
+	/* UTF-8 kept, blanks trimmed, control characters and quotes replaced */
+	ident_alias_add("02:00:00:00:a1:01", "  \xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88 \xe9\x83\xa8\xe5\xb1\x8b  ");
+	CHECK(!strcmp(ident_alias(MAC(0xa1, 0x01)), "\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88 \xe9\x83\xa8\xe5\xb1\x8b"));
+	ident_alias_add("02:00:00:00:a1:01", "a\"b\\c\nd");
+	CHECK(!strcmp(ident_alias(MAC(0xa1, 0x01)), "a_b_c_d"));
+	/* invalid UTF-8 (stray continuation, truncated sequence) is replaced */
+	ident_alias_add("02:00:00:00:a1:01", "x\x80y\xe3\x83");
+	CHECK(!strcmp(ident_alias(MAC(0xa1, 0x01)), "x_y__"));
+
+	/* overlong: ASCII cut at 63 bytes */
+	memset(big, 'n', 300);
+	big[300] = 0;
+	ident_alias_add("02:00:00:00:a1:01", big);
+	CHECK(strlen(ident_alias(MAC(0xa1, 0x01))) == 63);
+
+	/* overlong UTF-8: cut on a character boundary, never inside one */
+	big[0] = 0;
+	for (i = 0; i < 40; i++)
+		strcat(big, "\xe3\x81\x82");
+	ident_alias_add("02:00:00:00:a1:01", big);
+	memset(exp, 0, sizeof(exp));
+	for (i = 0; i < 21; i++)
+		strcat(exp, "\xe3\x81\x82");
+	CHECK(!strcmp(ident_alias(MAC(0xa1, 0x01)), exp));
+	/* 2 ASCII + 3-byte chars: 2 + 20*3 = 62, the 21st does not fit */
+	big[0] = 0;
+	strcat(big, "ab");
+	for (i = 0; i < 40; i++)
+		strcat(big, "\xe3\x81\x82");
+	ident_alias_add("02:00:00:00:a1:01", big);
+	CHECK(strlen(ident_alias(MAC(0xa1, 0x01))) == 62);
+
+	/* cap: 256 distinct MACs kept, the 257th dropped, an update still works */
+	ident_aliases_clear();
+	for (i = 0; i < 300; i++) {
+		char mac[32];
+
+		snprintf(mac, sizeof(mac), "02:00:00:00:%02x:%02x", 0xb0 + i / 256, i % 256);
+		ident_alias_add(mac, "n");
+	}
+	CHECK(ident_alias(MAC(0xb0, 0x00)) != NULL);
+	CHECK(ident_alias(MAC(0xb0, 0xff)) != NULL);
+	CHECK(ident_alias(MAC(0xb1, 0x00)) == NULL);
+	ident_alias_add("02:00:00:00:b0:05", "updated");
+	CHECK(!strcmp(ident_alias(MAC(0xb0, 0x05)), "updated"));
+	ident_aliases_clear();
+	CHECK(ident_alias(MAC(0xb0, 0x00)) == NULL);
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -341,6 +453,7 @@ int main(void)
 	test_lease_path();
 	test_static_hosts();
 	test_via_self();
+	test_aliases();
 
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd))

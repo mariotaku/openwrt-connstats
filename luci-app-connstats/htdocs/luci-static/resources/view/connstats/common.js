@@ -1,6 +1,8 @@
 'use strict';
 'require baseclass';
 'require rpc';
+'require uci';
+'require ui';
 
 var callStatus = rpc.declare({ object: 'connstats', method: 'status', expect: { '': {} } });
 var callDevices = rpc.declare({ object: 'connstats', method: 'devices', params: [ 'days' ], expect: { devices: [] } });
@@ -71,6 +73,8 @@ return baseclass.extend({
 		if (!ip && lease)
 			ip = self.clean(lease.ipaddr);
 
+		rv.alias = self.clean(d.alias);
+		rv.nameSource = self.clean(d.name_source);
 		rv.ip = ip;
 		rv.router = !!(ip && ctx.routers[ip]);
 		rv.title = rv.router ? _('This router') : (name || ip || mac || _('Unknown device'));
@@ -108,6 +112,120 @@ return baseclass.extend({
 		});
 
 		return E('small', { 'style': 'display:block;opacity:.7' }, out);
+	},
+
+	/* the "DNS bypass" badge, with the reason as its tooltip; '' when not flagged */
+	dnsBadge: function(d) {
+		if (!d.dns_bypass)
+			return '';
+
+		return E('span', {
+			'style': 'background:#f0ad4e;color:#fff;padding:2px 6px;border-radius:3px;margin-left:.5em;font-size:90%;font-weight:normal',
+			'title': d.dns_bypass_reason || _('DNS bypass')
+		}, _('DNS bypass'));
+	},
+
+	/* the user's alias for a MAC, from the loaded connstats config ('' if none) */
+	aliasOf: function(mac) {
+		var rv = '';
+
+		uci.sections('connstats', 'alias').forEach(function(s) {
+			if (!rv && String(s.mac || '').toLowerCase() == mac && s.name)
+				rv = String(s.name);
+		});
+
+		return rv;
+	},
+
+	/* Write (name non-empty) or delete (name empty) the alias section of a MAC,
+	 * then save and apply the way the Tracked checkbox does */
+	setAlias: function(mac, name) {
+		var found = [];
+
+		name = String(name || '').trim();
+
+		uci.sections('connstats', 'alias').forEach(function(s) {
+			if (String(s.mac || '').toLowerCase() == mac)
+				found.push(s['.name']);
+		});
+
+		if (!name) {
+			found.forEach(function(sid) { uci.remove('connstats', sid); });
+		}
+		else {
+			var sid = found.shift() || uci.add('connstats', 'alias');
+
+			uci.set('connstats', sid, 'mac', mac);
+			uci.set('connstats', sid, 'name', name);
+			found.forEach(function(x) { uci.remove('connstats', x); });
+		}
+
+		return uci.save().then(function() {
+			return ui.changes.apply();
+		}).then(function() {
+			uci.unload('connstats');
+			return uci.load('connstats');
+		});
+	},
+
+	renameDialog: function(mac, title, done) {
+		var self = this, current = self.aliasOf(mac),
+		    input = E('input', {
+			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
+			'maxlength': 63, 'value': current, 'placeholder': _('Device name')
+		    }),
+		    finish = function(name) {
+			ui.hideModal();
+			return self.setAlias(mac, name).then(done);
+		    };
+
+		input.addEventListener('keydown', function(ev) {
+			if (ev.key == 'Enter') {
+				ev.preventDefault();
+				finish(input.value);
+			}
+		});
+
+		ui.showModal(_('Rename device'), [
+			E('p', {}, [ E('strong', {}, title), ' ', E('span', { 'style': 'font-family:monospace' }, mac) ]),
+			E('p', {}, _('A name set here replaces the DHCP name. Leave it empty or use Remove to go back to the DHCP name.')),
+			input,
+			E('div', { 'class': 'right', 'style': 'margin-top:1em' }, [
+				E('button', { 'class': 'cbi-button', 'click': ui.hideModal }, _('Cancel')),
+				' ',
+				current ? E('button', {
+					'class': 'cbi-button cbi-button-negative',
+					'click': function() { finish(''); }
+				}, _('Remove')) : '',
+				current ? ' ' : '',
+				E('button', {
+					'class': 'cbi-button cbi-button-positive important',
+					'click': function() { finish(input.value); }
+				}, _('Save'))
+			])
+		]);
+
+		input.focus();
+		input.select();
+	},
+
+	/* small pencil button; nothing for a device without a MAC */
+	renameButton: function(id, done) {
+		var self = this;
+
+		if (id.noMac || !id.mac || id.router)
+			return '';
+
+		return E('button', {
+			'class': 'cbi-button cbi-button-neutral',
+			'style': 'margin-left:.5em;padding:0 .4em;min-width:0;line-height:1.4',
+			'title': _('Rename'),
+			'aria-label': _('Rename'),
+			'click': function(ev) {
+				ev.preventDefault();
+				self.renameDialog(id.mac, id.title, done);
+			}
+		}, '\u270E');
 	},
 
 	deviceURL: function(mac, days) {

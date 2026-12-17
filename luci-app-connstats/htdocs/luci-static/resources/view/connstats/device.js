@@ -1,6 +1,7 @@
 'use strict';
 'require view';
 'require poll';
+'require uci';
 'require ui';
 'require dom';
 'require network';
@@ -66,7 +67,7 @@ return view.extend({
 	days: parseInt((new URLSearchParams(window.location.search)).get('days'), 10) || 1,
 
 	load: function() {
-		return this.fetch();
+		return Promise.all([ uci.load('connstats'), this.fetch() ]).then(function(r) { return r[1]; });
 	},
 
 	fetch: function() {
@@ -102,7 +103,7 @@ return view.extend({
 	},
 
 	body: function(data) {
-		var mac = this.mac, dev, nodes = [];
+		var mac = this.mac, dev, nodes = [], self = this;
 
 		if (!mac) {
 			return E('p', {}, [
@@ -124,7 +125,10 @@ return view.extend({
 		/* title and identity line as in the device list: the line must not sit
 		 * in a <p>, the theme dims "p small" on top of the line's own opacity */
 		nodes.push(E('div', { 'style': 'margin-bottom:9px' }, [
-			E('strong', {}, id.title), cs.identityLine(id)
+			E('strong', {}, id.title),
+			cs.renameButton(id, function() { return self.update(); }),
+			cs.dnsBadge(dev),
+			cs.identityLine(id)
 		]));
 
 		nodes.push(E('p', {}, [
@@ -145,15 +149,20 @@ return view.extend({
 		return E('div', {}, nodes);
 	},
 
+	update: function() {
+		var self = this;
+
+		return self.fetch().then(function(d) {
+			dom.content(self.box, self.body(d));
+		});
+	},
+
 	render: function(data) {
 		var box = E('div', { 'id': 'cs-detail' }, this.body(data)),
 		    self = this;
 
-		poll.add(function() {
-			return self.fetch().then(function(d) {
-				dom.content(box, self.body(d));
-			});
-		}, 10);
+		this.box = box;
+		poll.add(function() { return self.update(); }, 10);
 
 		return E('div', {}, [
 			E('h2', _('Device Detail')),

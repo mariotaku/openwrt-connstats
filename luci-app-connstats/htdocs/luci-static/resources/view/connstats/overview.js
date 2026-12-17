@@ -66,39 +66,61 @@ return view.extend({
 		}).catch(function() { return []; });
 	},
 
-	buildRows: function(devices, ctx) {
-		var seen = {}, self = this;
+	/* { tracked: [ items ], untracked: [ items ] }, most bytes first in each */
+	buildItems: function(devices, ctx) {
+		var seen = {};
 
 		(devices || []).forEach(function(d) { seen[d.mac] = true; });
 
 		/* devices selected in the config that have no data (yet) */
 		var extra = listedMacs().filter(function(m) { return !seen[m]; }).map(function(m) {
 			return {
-				mac: m, ip: '', hostname: '',
+				mac: m, ip: '', hostname: cs.aliasOf(m),
 				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
 				dns_bypass: false, dns_bypass_reason: '', nodata: true
 			};
+		});
+
+		/* devices LuCI knows from the DHCP leases that are not tracked and have no row */
+		var known = {};
+
+		(devices || []).forEach(function(d) { known[d.mac] = true; });
+		extra.forEach(function(d) { known[d.mac] = true; });
+
+		Object.keys(ctx.byMac).forEach(function(m) {
+			var l = ctx.byMac[m];
+
+			if (known[m] || isTracked(m) || (l.ipaddr && ctx.routers[l.ipaddr]))
+				return;
+
+			extra.push({
+				mac: m, ip: cs.clean(l.ipaddr), hostname: cs.aliasOf(m),
+				conns: 0, bytes_out: 0, bytes_in: 0, bytes: 0, destinations: 0,
+				dns_bypass: false, dns_bypass_reason: '', nodata: true, blank: true
+			});
 		});
 
 		var items = (devices || []).concat(extra).map(function(d) {
 			var id = cs.identity(d, ctx);
 
 			return { d: d, id: id, tracked: !id.noMac && isTracked(d.mac) };
-		});
+		}), rv = { tracked: [], untracked: [] };
 
-		/* tracked devices first, then the untracked ones; most bytes first in each */
 		items.sort(function(a, b) {
-			if (a.tracked != b.tracked)
-				return a.tracked ? -1 : 1;
-
-			return (b.d.bytes || 0) - (a.d.bytes || 0);
+			return ((b.d.bytes || 0) - (a.d.bytes || 0)) ||
+			       a.id.title.toLowerCase().localeCompare(b.id.title.toLowerCase()) ||
+			       String(a.id.ip).localeCompare(String(b.id.ip), undefined, { numeric: true });
 		});
+		items.forEach(function(it) { (it.tracked ? rv.tracked : rv.untracked).push(it); });
+
+		return rv;
+	},
+
+	buildRows: function(items) {
+		var self = this;
 
 		return items.map(function(it) {
 			var d = it.d, id = it.id,
-			    mute = function(n) {
-				return it.tracked ? n : E('span', { 'style': 'opacity:.55' }, n);
-			    },
 			    cb = E('input', { type: 'checkbox', 'class': 'cbi-input-checkbox' }),
 			    title = d.nodata ? id.title : E('a', { href: cs.deviceURL(d.mac, self.days) }, id.title);
 
@@ -116,34 +138,32 @@ return view.extend({
 			}
 
 			return [
-				[ id.title.toLowerCase(), mute(E('div', {}, [ title, cs.identityLine(id) ])) ],
-				[ String(d.conns || 0), mute('%d'.format(d.conns || 0)) ],
-				[ String(d.bytes || 0), mute('%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in))) ],
-				[ String(d.destinations || 0), mute('%d'.format(d.destinations || 0)) ],
-				[ d.dns_bypass ? '1' : '0', d.dns_bypass
-					? E('span', {
-						'style': 'background:#f0ad4e;color:#fff;padding:2px 6px;border-radius:3px',
-						'title': d.dns_bypass_reason || _('DNS bypass')
-					}, _('DNS bypass'))
-					: '' ],
+				[ id.title.toLowerCase(), E('div', {}, [
+					title,
+					cs.renameButton(id, function() { return self.refresh(); }),
+					cs.dnsBadge(d),
+					cs.identityLine(id)
+				]) ],
+				[ String(d.conns || 0), d.blank ? '\u2014' : '%d'.format(d.conns || 0) ],
+				[ String(d.bytes || 0), d.blank ? '\u2014' : '%s / %s'.format(cs.bytes(d.bytes_out), cs.bytes(d.bytes_in)) ],
+				[ String(d.destinations || 0), d.blank ? '\u2014' : '%d'.format(d.destinations || 0) ],
 				[ it.tracked ? '1' : '0', cb ]
 			];
 		});
 	},
 
-	renderTable: function(devices, ctx) {
-		var table = E('table', { 'class': 'table', 'id': 'cs-devices' }, [
+	renderTable: function(items, id, empty) {
+		var table = E('table', { 'class': 'table', 'id': id }, [
 			E('tr', { 'class': 'tr table-titles' }, [
 				E('th', { 'class': 'th' }, _('Device')),
 				E('th', { 'class': 'th' }, _('Connections')),
 				E('th', { 'class': 'th' }, _('Bytes (out / in)')),
 				E('th', { 'class': 'th' }, _('Destinations')),
-				E('th', { 'class': 'th' }, _('DNS')),
 				E('th', { 'class': 'th' }, _('Tracked'))
 			])
 		]);
 
-		cbi_update_table(table, this.buildRows(devices, ctx), E('em', _('No data collected yet.')));
+		cbi_update_table(table, this.buildRows(items), empty);
 
 		return table;
 	},
@@ -161,7 +181,14 @@ return view.extend({
 			.format(status.mode == 'include' ? _('include only listed devices') : _('exclude listed devices'),
 			        status.devices, status.destinations, cs.bytes(status.memory_estimate)));
 
-		dom.content(box, [ head, this.renderTable(devices, cs.context(this.leases, this.routers, this.hints)) ]);
+		var sets = this.buildItems(devices, cs.context(this.leases, this.routers, this.hints)),
+		    nodes = [ head, this.renderTable(sets.tracked, 'cs-devices', E('em', _('No data collected yet.'))) ];
+
+		if (sets.untracked.length)
+			nodes.push(E('h3', _('Untracked devices')),
+			           this.renderTable(sets.untracked, 'cs-untracked'));
+
+		dom.content(box, nodes);
 	},
 
 	refresh: function() {

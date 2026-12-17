@@ -180,7 +180,22 @@ cs_devices(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 				blobmsg_add_string(&b, "via_hostname", vh);
 		}
 
-		blobmsg_add_string(&b, "hostname", d->hostname);
+		/* effective name, looked up now so an alias change shows at once */
+		{
+			const char *src = NULL, *al = ident_alias(d->id);
+			const char *nm = ident_name_src(d->id, d->ip, &src);
+
+			if (!nm && d->hostname[0]) {
+				nm = d->hostname;
+				src = "lease";
+			}
+
+			blobmsg_add_string(&b, "hostname", nm ? nm : "");
+			if (src)
+				blobmsg_add_string(&b, "name_source", src);
+			if (al)
+				blobmsg_add_string(&b, "alias", al);
+		}
 		blobmsg_add_u64(&b, "conns", d->conns);
 		blobmsg_add_u64(&b, "bytes_out", d->bytes_out);
 		blobmsg_add_u64(&b, "bytes_in", d->bytes_in);
