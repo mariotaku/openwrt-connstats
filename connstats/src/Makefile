@@ -1,0 +1,38 @@
+# Used both by the OpenWrt package (CC/CFLAGS/LDFLAGS come from the build
+# system) and on the host for `make test`.
+
+CC ?= cc
+HOSTCC ?= gcc
+CFLAGS ?= -O2
+WARN = -Wall -Wextra
+STD = -std=gnu99 -D_GNU_SOURCE
+
+OBJS = main.o ct.o neigh.o dnsparse.o dnsmap.o nflog.o store.o history.o ubus.o
+
+all: connstats
+
+connstats: $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJS) -lubus -lubox -luci -lnl-tiny -lz
+
+%.o: %.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(STD) $(WARN) -c -o $@ $<
+
+# Host-side unit tests (host gcc, no cross libs): DNS reply parser and tables.
+test: test_dnsparse test_store
+	./test_dnsparse
+	./test_store
+
+test_store: test_store.c store.c history.c store.h history.h connstats.h dnsmap.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_store.c store.c history.c -lz
+
+test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_dnsparse.c dnsparse.c
+
+
+
+clean:
+	rm -f connstats test_dnsparse test_store *.o
+
+.PHONY: all test clean

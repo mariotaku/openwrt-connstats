@@ -1,0 +1,4 @@
+# host test binaries and objects
+connstats/src/test_dnsparse
+connstats/src/test_store
+*.o

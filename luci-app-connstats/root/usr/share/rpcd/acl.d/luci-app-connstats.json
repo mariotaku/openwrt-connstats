@@ -1,0 +1,17 @@
+{
+	"luci-app-connstats": {
+		"description": "Grant access to connstats statistics and configuration",
+		"read": {
+			"ubus": {
+				"connstats": [ "status", "devices", "top", "ports" ]
+			},
+			"uci": [ "connstats" ]
+		},
+		"write": {
+			"ubus": {
+				"connstats": [ "reset" ]
+			},
+			"uci": [ "connstats" ]
+		}
+	}
+}

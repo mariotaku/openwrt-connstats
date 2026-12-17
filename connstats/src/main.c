@@ -1,0 +1,727 @@
+/* SPDX-License-Identifier: ISC */
+/*
+ * connstats: per-device outbound connection statistics.
+ *
+ * Single threaded, uloop driven. Flows come from conntrack events plus a
+ * periodic counter-zeroing dump (ct.c, derived from nlbwmon), destination
+ * names from DNS replies copied by NFLOG (nflog.c).
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/signalfd.h>
+#include <arpa/inet.h>
+
+#include <libubox/uloop.h>
+#include <libubox/blobmsg.h>
+#include <libubus.h>
+#include <uci.h>
+
+#include "connstats.h"
+#include "ct.h"
+#include "neigh.h"
+#include "nflog.h"
+#include "dnsmap.h"
+#include "store.h"
+#include "history.h"
+
+struct cs_config cfg;
+unsigned long cs_stat_ct_events, cs_stat_ct_dumps, cs_stat_flows;
+unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers;
+
+struct ubus_context *cs_ubus_ctx;
+int cs_ubus_init(void);
+
+#define MAX_SUBNETS 16
+
+struct subnet {
+	uint32_t net, mask, addr;
+};
+
+static struct subnet subnets[MAX_SUBNETS];
+static int n_subnets;
+static time_t started;
+static int nflog_active_group = -1;
+
+static struct uloop_timeout refresh_timer, save_timer, persist_timer;
+static struct uloop_fd sig_fd;
+
+/* well-known DoH resolvers, host order */
+#define IP4(a, b, c, d) (((uint32_t)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
+static const uint32_t doh_ips[] = {
+	IP4(1, 1, 1, 1), IP4(1, 0, 0, 1), IP4(8, 8, 8, 8), IP4(8, 8, 4, 4),
+	IP4(9, 9, 9, 9), IP4(149, 112, 112, 112), IP4(208, 67, 222, 222),
+	IP4(208, 67, 220, 220), IP4(94, 140, 14, 14), IP4(94, 140, 15, 15),
+};
+
+time_t
+cs_mono(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
+time_t cs_started(void) { return started; }
+int cs_n_subnets(void) { return n_subnets; }
+
+void
+cs_subnet_str(int i, char *buf, size_t len)
+{
+	struct in_addr a = { .s_addr = htonl(subnets[i].net) };
+	char ip[INET_ADDRSTRLEN];
+
+	inet_ntop(AF_INET, &a, ip, sizeof(ip));
+	snprintf(buf, len, "%s/%d", ip, __builtin_popcount(subnets[i].mask));
+}
+
+bool
+cs_is_lan(uint32_t ip)
+{
+	int i;
+
+	for (i = 0; i < n_subnets; i++)
+		if ((ip & subnets[i].mask) == subnets[i].net)
+			return true;
+
+	return false;
+}
+
+static bool
+is_router(uint32_t ip)
+{
+	int i;
+
+	for (i = 0; i < n_subnets; i++)
+		if (subnets[i].addr == ip)
+			return true;
+
+	return false;
+}
+
+/* not LAN, private, loopback, link-local, multicast, broadcast/reserved */
+static bool
+is_remote(uint32_t ip)
+{
+	if ((ip >> 24) == 0 || (ip >> 24) == 10 || (ip >> 24) == 127)
+		return false;
+
+	if ((ip >> 16) == IP4(169, 254, 0, 0) >> 16 || (ip >> 20) == IP4(172, 16, 0, 0) >> 20 ||
+	    (ip >> 16) == IP4(192, 168, 0, 0) >> 16)
+		return false;
+
+	if ((ip >> 28) >= 0xe)		/* 224/4 multicast, 240/4 reserved + broadcast */
+		return false;
+
+	return !cs_is_lan(ip);
+}
+
+static bool
+is_doh(uint32_t ip)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(doh_ips) / sizeof(doh_ips[0]); i++)
+		if (doh_ips[i] == ip)
+			return true;
+
+	return false;
+}
+
+bool
+cs_selected(uint64_t id)
+{
+	int i;
+
+	for (i = 0; i < cfg.n_sel; i++)
+		if (cfg.sel[i] == id)
+			return cfg.include_mode;
+
+	return !cfg.include_mode;
+}
+
+/* ---- DHCP leases ---------------------------------------------------- */
+
+static void
+leases_apply(void)
+{
+	char line[256], mac[32], ip[32], host[64];
+	unsigned long exp;
+	FILE *f;
+
+	if (!store_main()->ndev)
+		return;
+
+	f = fopen(CS_LEASE_FILE, "r");
+	if (!f)
+		return;
+
+	while (fgets(line, sizeof(line), f)) {
+		struct device *d;
+		uint64_t id;
+		int i;
+
+		if (sscanf(line, "%lu %31s %31s %63s", &exp, mac, ip, host) != 4)
+			continue;
+
+		if (!strcmp(host, "*"))
+			continue;
+
+		if (store_id_parse(mac, &id) && (d = store_find(store_main(), id))) {
+			for (i = 0; host[i]; i++)
+				if ((unsigned char)host[i] <= 0x20 || (unsigned char)host[i] >= 0x7f ||
+				    host[i] == '"' || host[i] == '\\')
+					host[i] = '_';
+
+			snprintf(d->hostname, sizeof(d->hostname), "%s", host);
+		}
+	}
+
+	fclose(f);
+}
+
+/* ---- flows ---------------------------------------------------------- */
+
+static void
+add_bypass(struct device *d, uint32_t flag, const char *kind, uint32_t ip)
+{
+	struct in_addr a = { .s_addr = htonl(ip) };
+	char buf[64], ipb[INET_ADDRSTRLEN];
+
+	if (d->bypass & flag)
+		return;
+
+	inet_ntop(AF_INET, &a, ipb, sizeof(ipb));
+	snprintf(buf, sizeof(buf), "%s:%s", kind, ipb);
+	store_bypass(d, flag, buf);
+}
+
+static void
+on_flow(const struct ct_flow *f)
+{
+	bool tcpudp = (f->proto == 6 || f->proto == 17);
+	bool dns = tcpudp && f->dport == 53;
+	bool dot = f->proto == 6 && f->dport == 853;
+	bool doh = tcpudp && f->dport == 443 && is_doh(f->dst);
+	bool remote;
+	uint8_t mac[6];
+	uint64_t id;
+	struct device *d;
+	bool created;
+	time_t wall;
+
+	/* cheapest checks first: local side must be LAN */
+	if (!cs_is_lan(f->src))
+		return;
+
+	remote = is_remote(f->dst);
+
+	if (!remote && !(dns && !is_router(f->dst)))
+		return;
+
+	if (neigh_lookup(f->src, mac)) {
+		id = ID_IPFLAG | f->src;
+	}
+	else {
+		int i;
+
+		id = 0;
+		for (i = 0; i < 6; i++)
+			id = (id << 8) | mac[i];
+	}
+
+	/* unselected devices are dropped here and never stored */
+	if (!cs_selected(id))
+		return;
+
+	wall = time(NULL);
+	d = store_get(store_main(), id, f->src, wall, &created);
+	if (!d)
+		return;
+
+	if (created)
+		leases_apply();
+
+	if (dns && !is_router(f->dst))
+		add_bypass(d, BYP_DNS, "dns", f->dst);
+
+	if (dot)
+		add_bypass(d, BYP_DOT, "dot", f->dst);
+
+	if (doh)
+		add_bypass(d, BYP_DOH, "doh", f->dst);
+
+	if (remote) {
+		const char *label = dnsmap_lookup4(f->src, f->dst, cs_mono());
+		char ipb[INET_ADDRSTRLEN];
+
+		if (!label) {
+			struct in_addr a = { .s_addr = htonl(f->dst) };
+
+			inet_ntop(AF_INET, &a, ipb, sizeof(ipb));
+			label = ipb;
+		}
+
+		store_account(d, label, f->proto, f->dport, f->dst,
+		              f->is_new ? 1 : 0, f->out_bytes, f->in_bytes, wall);
+	}
+}
+
+/* ---- LAN subnets from netifd ---------------------------------------- */
+
+struct subnet_acc {
+	struct subnet s[MAX_SUBNETS];
+	int n;
+};
+
+static void
+status_cb(struct ubus_request *req, int type UNUSED, struct blob_attr *msg)
+{
+	static const struct blobmsg_policy p[] = {
+		{ "ipv4-address", BLOBMSG_TYPE_ARRAY },
+	};
+	static const struct blobmsg_policy ap[] = {
+		{ "address", BLOBMSG_TYPE_STRING },
+		{ "mask", BLOBMSG_TYPE_INT32 },
+	};
+	struct subnet_acc *acc = req->priv;
+	struct blob_attr *tb[1], *cur;
+	size_t rem;
+
+	blobmsg_parse(p, 1, tb, blob_data(msg), blob_len(msg));
+
+	if (!tb[0])
+		return;
+
+	blobmsg_for_each_attr(cur, tb[0], rem) {
+		struct blob_attr *t[2];
+		struct in_addr a;
+		uint32_t mask, addr;
+		uint32_t bits;
+
+		blobmsg_parse(ap, 2, t, blobmsg_data(cur), blobmsg_data_len(cur));
+
+		if (!t[0] || !t[1] || acc->n >= MAX_SUBNETS)
+			continue;
+
+		if (inet_pton(AF_INET, blobmsg_get_string(t[0]), &a) != 1)
+			continue;
+
+		bits = blobmsg_get_u32(t[1]);
+		if (bits > 32)
+			continue;
+
+		addr = ntohl(a.s_addr);
+		mask = bits ? ~0u << (32 - bits) : 0;
+		acc->s[acc->n].addr = addr;
+		acc->s[acc->n].mask = mask;
+		acc->s[acc->n].net = addr & mask;
+		acc->n++;
+	}
+}
+
+static void
+subnets_refresh(void)
+{
+	struct subnet_acc acc = { .n = 0 };
+	int i, ok = 0;
+	char path[64];
+	uint32_t id;
+
+	for (i = 0; i < cfg.n_lan; i++) {
+		snprintf(path, sizeof(path), "network.interface.%s", cfg.lan[i]);
+
+		if (ubus_lookup_id(cs_ubus_ctx, path, &id))
+			continue;
+
+		if (!ubus_invoke(cs_ubus_ctx, id, "status", NULL, status_cb, &acc, 1000))
+			ok++;
+	}
+
+	/* keep the previous set if netifd could not be asked */
+	if (ok) {
+		memcpy(subnets, acc.s, sizeof(subnets));
+		n_subnets = acc.n;
+	}
+}
+
+/* ---- config --------------------------------------------------------- */
+
+static int
+opt_int(struct uci_section *s, const char *name, int def, int min, int max)
+{
+	const char *v = uci_lookup_option_string(s->package->ctx, s, name);
+	int n;
+
+	if (!v)
+		return def;
+
+	n = atoi(v);
+	if (n < min)
+		n = min;
+	if (n > max)
+		n = max;
+
+	return n;
+}
+
+static void
+add_sel(const char *s)
+{
+	uint64_t id;
+
+	if (cfg.n_sel < CS_MAX_SEL && store_id_parse(s, &id) && !(id & ID_IPFLAG))
+		cfg.sel[cfg.n_sel++] = id;
+}
+
+static int
+cfg_load(void)
+{
+	struct uci_context *u = uci_alloc_context();
+	struct uci_package *pkg = NULL;
+	struct uci_section *s = NULL;
+	struct uci_element *e;
+	struct uci_option *o;
+	const char *v;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.refresh_interval = 30;
+	cfg.nflog_group = 53;
+	cfg.max_devices = 256;
+	cfg.max_dest = 512;
+	cfg.save_interval = 300;
+	cfg.persist_interval = 3600;
+	cfg.n_lan = 1;
+	snprintf(cfg.lan[0], sizeof(cfg.lan[0]), "lan");
+	snprintf(cfg.history_dir, sizeof(cfg.history_dir), "%s", CS_STATE_DIR "/history");
+	cfg.history_days = 30;
+
+	if (!u)
+		return -ENOMEM;
+
+	if (uci_load(u, "connstats", &pkg)) {
+		uci_free_context(u);
+		return -ENOENT;
+	}
+
+	s = uci_lookup_section(u, pkg, "main");
+
+	if (!s) {
+		uci_foreach_element(&pkg->sections, e) {
+			struct uci_section *c = uci_to_section(e);
+
+			if (!strcmp(c->type, "connstats")) {
+				s = c;
+				break;
+			}
+		}
+	}
+
+	if (!s) {
+		uci_free_context(u);
+		return -ENOENT;
+	}
+
+	v = uci_lookup_option_string(u, s, "enabled");
+	cfg.enabled = v && (!strcmp(v, "1") || !strcmp(v, "yes") || !strcmp(v, "on") ||
+	                    !strcmp(v, "true") || !strcmp(v, "enabled"));
+
+	v = uci_lookup_option_string(u, s, "mode");
+	cfg.include_mode = v && !strcmp(v, "include");
+
+	o = uci_lookup_option(u, s, "mac");
+	if (o && o->type == UCI_TYPE_LIST) {
+		uci_foreach_element(&o->v.list, e)
+			add_sel(e->name);
+	}
+	else if (o && o->type == UCI_TYPE_STRING) {
+		add_sel(o->v.string);
+	}
+
+	o = uci_lookup_option(u, s, "lan_interface");
+	if (o) {
+		cfg.n_lan = 0;
+
+		if (o->type == UCI_TYPE_LIST) {
+			uci_foreach_element(&o->v.list, e) {
+				if (cfg.n_lan < 8)
+					snprintf(cfg.lan[cfg.n_lan++], sizeof(cfg.lan[0]), "%s", e->name);
+			}
+		}
+		else {
+			snprintf(cfg.lan[cfg.n_lan++], sizeof(cfg.lan[0]), "%s", o->v.string);
+		}
+
+		if (!cfg.n_lan) {
+			cfg.n_lan = 1;
+			snprintf(cfg.lan[0], sizeof(cfg.lan[0]), "lan");
+		}
+	}
+
+	cfg.refresh_interval = opt_int(s, "refresh_interval", 30, 5, 3600);
+	cfg.nflog_group = opt_int(s, "nflog_group", 53, 0, 65535);
+	cfg.max_devices = opt_int(s, "max_devices", 256, 1, 4096);
+	cfg.max_dest = opt_int(s, "max_dest_per_device", 512, 8, 8192);
+	cfg.save_interval = opt_int(s, "save_interval", 300, 30, 86400);
+	cfg.persist_interval = opt_int(s, "persist_interval", 3600, 3600, 7 * 86400);
+
+	cfg.history_days = opt_int(s, "history_days", 30, 1, 366);
+
+	v = uci_lookup_option_string(u, s, "history_dir");
+	if (v && v[0] == '/')
+		snprintf(cfg.history_dir, sizeof(cfg.history_dir), "%s", v);
+
+	v = uci_lookup_option_string(u, s, "persist_path");
+	if (v && v[0])
+		snprintf(cfg.persist_path, sizeof(cfg.persist_path), "%s", v);
+
+	uci_free_context(u);
+	return 0;
+}
+
+/* ---- timers --------------------------------------------------------- */
+
+static char cur_day[9];
+static struct uloop_timeout midnight_timer;
+
+static void
+do_save(void)
+{
+	int err = store_save(store_main(), CS_STATE_FILE, cur_day);
+
+	if (err)
+		fprintf(stderr, "connstats: cannot save %s: %s\n", CS_STATE_FILE, strerror(-err));
+}
+
+static void
+refresh_cb(struct uloop_timeout *t)
+{
+	int err;
+
+	subnets_refresh();
+	err = ct_dump();
+
+	if (err)
+		fprintf(stderr, "connstats: conntrack dump failed: %s\n", strerror(-err));
+	else
+		cs_stat_ct_dumps++;
+
+	leases_apply();
+
+	/* netifd may not have brought the LAN up yet: ask again soon */
+	uloop_timeout_set(t, (n_subnets ? cfg.refresh_interval : 5) * 1000);
+}
+
+static void
+save_cb(struct uloop_timeout *t)
+{
+	do_save();
+	uloop_timeout_set(t, cfg.save_interval * 1000);
+}
+
+static void
+persist_cb(struct uloop_timeout *t)
+{
+	int err;
+
+	if (cfg.persist_path[0]) {
+		err = store_save(store_main(), cfg.persist_path, cur_day);
+
+		if (err)
+			fprintf(stderr, "connstats: cannot save %s: %s\n",
+			        cfg.persist_path, strerror(-err));
+	}
+
+	uloop_timeout_set(t, cfg.persist_interval * 1000);
+}
+
+static void
+setup_nflog(void)
+{
+	int err;
+
+	if (nflog_active_group == cfg.nflog_group)
+		return;
+
+	err = nflog_open(cfg.nflog_group, 512);
+
+	if (err) {
+		fprintf(stderr, "connstats: NFLOG group %d unavailable: %s "
+		        "(destinations will be shown as IP addresses)\n",
+		        cfg.nflog_group, strerror(-err));
+		nflog_active_group = -1;
+	}
+	else {
+		nflog_active_group = cfg.nflog_group;
+	}
+}
+
+/* close the finished day: history file, then start an empty table */
+static void
+close_day(const char *day)
+{
+	int err;
+
+	if (!store_main()->ndev)
+		return;
+
+	err = history_write(store_main(), day);
+	if (err)
+		fprintf(stderr, "connstats: cannot write history for %s: %s\n",
+		        day, strerror(-err));
+
+	store_reset(store_main(), true, 0);
+}
+
+static void
+midnight_cb(struct uloop_timeout *t)
+{
+	ct_dump();
+	leases_apply();
+	close_day(cur_day);
+	history_day(0, cur_day);
+	do_save();
+	uloop_timeout_set(t, history_ms_to_midnight());
+}
+
+static void
+schedule_timers(void)
+{
+	uloop_timeout_set(&midnight_timer, history_ms_to_midnight());
+
+	uloop_timeout_set(&refresh_timer, cfg.refresh_interval * 1000);
+	uloop_timeout_set(&save_timer, cfg.save_interval * 1000);
+
+	if (cfg.persist_path[0])
+		uloop_timeout_set(&persist_timer, cfg.persist_interval * 1000);
+	else
+		uloop_timeout_cancel(&persist_timer);
+}
+
+static void
+sighup_cb(struct uloop_fd *fd, unsigned int events UNUSED)
+{
+	struct signalfd_siginfo si;
+
+	while (read(fd->fd, &si, sizeof(si)) == sizeof(si))
+		;
+
+	if (cfg_load()) {
+		fprintf(stderr, "connstats: reload failed, keeping defaults\n");
+		return;
+	}
+
+	if (!cfg.enabled) {
+		uloop_end();
+		return;
+	}
+
+	store_purge(store_main(), cs_selected);
+	setup_nflog();
+	subnets_refresh();
+	schedule_timers();
+}
+
+int
+main(int argc, char **argv)
+{
+	sigset_t set;
+	int err;
+
+	(void)argc;
+	(void)argv;
+
+	err = cfg_load();
+
+	if (err) {
+		fprintf(stderr, "connstats: cannot read /etc/config/connstats\n");
+		return 1;
+	}
+
+	if (!cfg.enabled)
+		return 0;
+
+	started = time(NULL);
+	mkdir(CS_STATE_DIR, 0755);
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGHUP);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+
+	uloop_init();
+
+	cs_ubus_ctx = ubus_connect(NULL);
+	if (!cs_ubus_ctx) {
+		fprintf(stderr, "connstats: cannot connect to ubus\n");
+		return 1;
+	}
+
+	ubus_add_uloop(cs_ubus_ctx);
+
+	if (cs_ubus_init()) {
+		fprintf(stderr, "connstats: cannot register ubus object\n");
+		return 1;
+	}
+
+	sig_fd.fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+	sig_fd.cb = sighup_cb;
+	if (sig_fd.fd >= 0)
+		uloop_fd_add(&sig_fd, ULOOP_READ);
+
+	subnets_refresh();
+
+	history_day(0, cur_day);
+
+	{
+		char saved[9] = "";
+
+		if (store_load(store_main(), CS_STATE_FILE, saved) < 0 && cfg.persist_path[0])
+			store_load(store_main(), cfg.persist_path, saved);
+
+		/* the data belongs to an earlier day: it becomes history */
+		if (saved[0] && strcmp(saved, cur_day))
+			close_day(saved);
+	}
+
+	history_prune();
+
+	err = ct_connect(1024 * 1024, on_flow);
+	if (err) {
+		fprintf(stderr, "connstats: conntrack netlink: %s\n", strerror(-err));
+		return 1;
+	}
+
+	setup_nflog();
+
+	midnight_timer.cb = midnight_cb;
+	refresh_timer.cb = refresh_cb;
+	save_timer.cb = save_cb;
+	persist_timer.cb = persist_cb;
+
+	/* first dump: zero the counters and pick up flows that already exist */
+	ct_dump();
+	leases_apply();
+	schedule_timers();
+
+	uloop_run();
+
+	/* final dump so the last interval is not lost, then persist */
+	ct_dump();
+	do_save();
+
+	if (cfg.persist_path[0])
+		store_save(store_main(), cfg.persist_path, cur_day);
+
+	nflog_close();
+	ct_close();
+	ubus_free(cs_ubus_ctx);
+	uloop_done();
+
+	return 0;
+}

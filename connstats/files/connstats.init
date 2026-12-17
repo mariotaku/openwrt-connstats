@@ -1,0 +1,88 @@
+#!/bin/sh /etc/rc.common
+
+START=70
+STOP=10
+
+USE_PROCD=1
+NAME=connstats
+PROG=/usr/sbin/connstats
+
+# The package ships symlinks in /usr/share/nftables.d/chain-pre/{forward,output}/
+# pointing at these generated files. fw4 skips dangling links, so the rules
+# exist exactly while the service runs.
+NFTDIR=/tmp/connstats/nft
+
+load_cfg() {
+	config_load connstats
+	config_get_bool enabled main enabled 1
+	config_get group main nflog_group 53
+}
+
+fw_reload() {
+	/etc/init.d/firewall reload >/dev/null 2>&1
+}
+
+# prints "changed" if a rule file was created or modified
+gen_rules() {
+	local ch rule changed=
+	rule="meta nfproto ipv4 udp sport 53 log group $group snaplen 512"
+
+	mkdir -p "$NFTDIR"
+	for ch in forward output; do
+		if [ "$(cat "$NFTDIR/$ch.nft" 2>/dev/null)" != "$rule" ]; then
+			echo "$rule" > "$NFTDIR/$ch.nft.new" && mv "$NFTDIR/$ch.nft.new" "$NFTDIR/$ch.nft"
+			changed=1
+		fi
+	done
+
+	echo "$changed"
+}
+
+start_service() {
+	load_cfg
+	[ "$enabled" = 1 ] || return 0
+
+	sysctl -qw net.netfilter.nf_conntrack_acct=1 2>/dev/null
+
+	[ -n "$(gen_rules)" ] && fw_reload
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param respawn
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	if [ -e "$NFTDIR/forward.nft" ] || [ -e "$NFTDIR/output.nft" ]; then
+		rm -f "$NFTDIR"/*.nft "$NFTDIR"/*.nft.new
+		fw_reload
+	fi
+}
+
+# The daemon re-reads the UCI config on SIGHUP; only the firewall rules (the
+# NFLOG group) need regenerating here.
+reload_service() {
+	load_cfg
+
+	if [ "$enabled" != 1 ]; then
+		stop
+		return
+	fi
+
+	if procd_running "$NAME"; then
+		[ -n "$(gen_rules)" ] && fw_reload
+		procd_send_signal "$NAME" "" HUP
+	else
+		start
+	fi
+}
+
+# do not reload the firewall on reboot; procd stops the daemon itself
+shutdown() {
+	procd_kill "$NAME" 2>/dev/null
+}
+
+service_triggers() {
+	procd_add_reload_trigger connstats
+}

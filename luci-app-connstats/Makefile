@@ -1,0 +1,11 @@
+include $(TOPDIR)/rules.mk
+
+LUCI_TITLE:=LuCI app for connstats (per-device connection statistics)
+LUCI_DEPENDS:=+luci-base +connstats
+
+PKG_LICENSE:=ISC
+PKG_MAINTAINER:=connstats contributors
+
+include $(TOPDIR)/feeds/luci/luci.mk
+
+# call BuildPackage - OpenWrt buildroot signature

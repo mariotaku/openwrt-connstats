@@ -1,0 +1,2 @@
+# per-flow byte counters, needed by connstats
+net.netfilter.nf_conntrack_acct=1
