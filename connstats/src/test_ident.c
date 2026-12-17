@@ -92,8 +92,9 @@ static void test_identity(void)
 	/* 1. a lease wins over the ARP MAC; via is the ARP MAC */
 	id = ident_resolve(IP(16), &via);
 	CHECK(id == MAC(0xaa, 0x01) && via == MAC(0xed, 0x48));
+	/* the extender's own traffic arrives from its radio: no via */
 	id = ident_resolve(IP(3), &via);
-	CHECK(id == MAC(0xed, 0x40) && via == MAC(0xed, 0x48));
+	CHECK(id == MAC(0xed, 0x40) && via == 0);
 
 	/* 3. no lease and the ARP MAC is shared: key by IP, via kept */
 	id = ident_resolve(IP(122), &via);
@@ -125,6 +126,56 @@ static void test_identity(void)
 	CHECK(ident_via_hostname(MAC(0x77, 0x48)) == NULL);
 }
 
+static void test_via_self(void)
+{
+	uint64_t via, id;
+
+	/* the extender (lease :40, radio :48) and a client behind it */
+	arp_set(40, 0xb0, 0x48);
+	arp_set(41, 0xb0, 0x48);
+	write_leases("9999 02:00:00:00:b0:40 10.0.0.40 ext-example *\n"
+	             "9999 02:00:00:00:c0:01 10.0.0.41 client-example *\n", 3000);
+	now_mono += 40;
+	ident_poll();
+	id = ident_resolve(IP(40), &via);
+	CHECK(id == MAC(0xb0, 0x40) && via == 0);
+	id = ident_resolve(IP(41), &via);
+	CHECK(id == MAC(0xc0, 0x01) && via == MAC(0xb0, 0x48));
+
+	/* exact owner: a static host listing both MACs is the device itself */
+	ident_hosts_clear();
+	ident_host_add("ext-static", "02:00:00:00:b0:40 02:00:00:00:b0:48", NULL);
+	write_leases("9999 02:00:00:00:b0:40 10.0.0.40 ext-example *\n"
+	             "9999 02:00:00:00:c0:01 10.0.0.41 client-example *\n", 3001);
+	now_mono += 40;
+	ident_poll();
+	id = ident_resolve(IP(40), &via);
+	CHECK(id == MAC(0xb0, 0x40) && via == 0);
+	id = ident_resolve(IP(41), &via);
+	CHECK(via == MAC(0xb0, 0x48));
+
+	/* a static host owning only the via MAC names another device: kept */
+	ident_hosts_clear();
+	ident_host_add("ext-radio", "02:00:00:00:b0:48", NULL);
+	now_mono += 40;
+	ident_poll();
+	id = ident_resolve(IP(40), &via);
+	CHECK(via == MAC(0xb0, 0x48));
+	ident_hosts_clear();
+
+	/* an exact lease on the via MAC for another device: kept */
+	write_leases("9999 02:00:00:00:b0:40 10.0.0.40 ext-example *\n"
+	             "9999 02:00:00:00:b0:48 10.0.0.42 radio-example *\n"
+	             "9999 02:00:00:00:c0:01 10.0.0.41 client-example *\n", 3002);
+	now_mono += 40;
+	ident_poll();
+	id = ident_resolve(IP(40), &via);
+	CHECK(via == MAC(0xb0, 0x48));
+	id = ident_resolve(IP(41), &via);
+	CHECK(via == MAC(0xb0, 0x48));
+	(void)id;
+}
+
 static void test_changes(void)
 {
 	uint64_t via, id;
@@ -149,7 +200,7 @@ static void test_changes(void)
 
 	/* a new lease for a new address: found through the lookup miss */
 	write_leases("9999 02:00:00:00:bb:99 10.0.0.16 phone2 *\n"
-	             "9999 02:00:00:00:cc:07 10.0.0.77 newdev *\n", 2001);
+	             "9999 02:00:00:00:cc:07 10.0.0.77 newdev *\n", 3001);
 	now_mono += 2;
 	id = ident_resolve(IP(77), &via);
 	CHECK(id == MAC(0xcc, 0x07) && via == 0);
@@ -289,6 +340,7 @@ int main(void)
 	test_changes();
 	test_lease_path();
 	test_static_hosts();
+	test_via_self();
 
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd))

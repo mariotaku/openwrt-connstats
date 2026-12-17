@@ -797,6 +797,22 @@ main(int argc, char **argv)
 		if (!loaded && cfg.persist_path[0])
 			loaded = store_load(store_main(), cfg.persist_path, saved) >= 0;
 
+		/* a via saved by an earlier version may be the device's own
+		 * radio: re-resolve it now, an idle device sees no flow event */
+		if (loaded) {
+			struct table *t = store_main();
+			int i;
+
+			for (i = 0; i < t->ndev; i++) {
+				struct device *d = t->devs[i];
+				uint64_t v;
+
+				if (d->via && !(d->id & ID_IPFLAG) && d->ip &&
+				    ident_resolve(d->ip, &v) == d->id)
+					d->via = v;
+			}
+		}
+
 		/* the data belongs to an earlier day: it becomes history */
 		if (saved[0] && strcmp(saved, cur_day))
 			close_day(saved);

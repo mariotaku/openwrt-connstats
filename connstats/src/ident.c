@@ -343,6 +343,60 @@ arp_add(uint32_t ip, const uint8_t mac[6], void *arg UNUSED)
 		m->n++;
 }
 
+/* true when the entry that would name the via MAC (see ident_via_hostname)
+ * is the device itself: a static host listing both MACs, the lease of the
+ * identity MAC, or the only lease sharing the via MAC's first five bytes.
+ * The via MAC is then the device's own radio and is not recorded. Scans the
+ * leases, so it runs at rebuild time only. */
+static bool
+via_is_self(uint64_t id, uint64_t via)
+{
+	size_t i;
+	unsigned int j;
+	const char *near = NULL;
+	bool self = false;
+	int nnear = 0;
+
+	if (id & ID_IPFLAG)
+		return false;
+
+	for (i = 0; i < n_shosts; i++) {
+		bool hasvia = false, hasid = false;
+
+		for (j = 0; j < shosts[i].nmac; j++) {
+			hasvia |= shosts[i].mac[j] == via;
+			hasid |= shosts[i].mac[j] == id;
+		}
+
+		if (hasvia)
+			return hasid;
+	}
+
+	for (i = 0; i < n_leases; i++)
+		if (leases[i].id == via && leases[i].host[0])
+			return leases[i].id == id;
+
+	for (i = 0; i < n_leases; i++) {
+		if ((leases[i].id >> 8) != (via >> 8) || !leases[i].host[0])
+			continue;
+
+		if (!near || strcmp(near, leases[i].host)) {
+			near = leases[i].host;
+			nnear++;
+		}
+	}
+
+	if (nnear != 1)
+		return false;
+
+	for (i = 0; i < n_leases; i++)
+		if ((leases[i].id >> 8) == (via >> 8) && leases[i].id == id &&
+		    leases[i].host[0] && !strcmp(leases[i].host, near))
+			self = true;
+
+	return self;
+}
+
 static void
 rebuild(void)
 {
@@ -386,6 +440,8 @@ rebuild(void)
 		if (e->lease) {
 			e->id = e->lease;
 			e->via = e->arp != e->lease ? e->arp : 0;
+			if (e->via && via_is_self(e->id, e->via))
+				e->via = 0;
 		}
 		else if ((m = mac_find(e->arp, false)) && m->n == 1) {
 			e->id = e->arp;
