@@ -15,6 +15,7 @@
 
 struct table store_today;
 unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
+void (*store_bare_hook)(uint32_t rip);
 
 struct table *
 store_main(void)
@@ -503,6 +504,10 @@ store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx)
 				name = dev_name_for_ip(d, rip);
 			if (!name) {
 				bare++;
+
+				if (store_bare_hook && t == &store_today)
+					store_bare_hook(rip);
+
 				continue;
 			}
 

@@ -7,7 +7,7 @@ CFLAGS ?= -O2
 WARN = -Wall -Wextra
 STD = -std=gnu99 -D_GNU_SOURCE
 
-OBJS = main.o ct.o flowset.o neigh.o dnsparse.o dnsmap.o nflog.o store.o seen.o ident.o dohlist.o history.o ubus.o
+OBJS = main.o ct.o flowset.o neigh.o dnsparse.o dnsmap.o nflog.o store.o seen.o ident.o dohlist.o label.o tls.o sni.o ptr.o ptr_io.o history.o ubus.o
 
 all: connstats
 
@@ -18,13 +18,16 @@ connstats: $(OBJS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(STD) $(WARN) -c -o $@ $<
 
 # Host-side unit tests (host gcc, no cross libs): DNS reply parser and tables.
-test: test_dnsparse test_store test_seen test_ident test_doh test_flowset
+test: test_dnsparse test_store test_seen test_ident test_doh test_flowset test_sni test_label test_ptr
 	./test_dnsparse
 	./test_store
 	./test_seen
 	./test_ident
 	./test_doh
 	./test_flowset
+	./test_sni
+	./test_label
+	./test_ptr
 
 test_store: test_store.c store.c seen.c history.c store.h seen.h history.h connstats.h dnsmap.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -46,6 +49,19 @@ test_flowset: test_flowset.c flowset.c flowset.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		$(STD) $(WARN) -o $@ test_flowset.c flowset.c
 
+test_sni: test_sni.c tls.c sni.c tls.h sni.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_sni.c tls.c sni.c
+
+# dnsmap.c needs <libubox/list.h>: testinc has a stand-in for the host
+test_label: test_label.c label.c dnsmap.c dohlist.c store.c seen.c label.h dnsmap.h dohlist.h connstats.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -Itestinc -o $@ test_label.c label.c dnsmap.c dohlist.c store.c seen.c -lz
+
+test_ptr: test_ptr.c ptr.c dnsparse.c ptr.h dnsparse.h
+	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+		$(STD) $(WARN) -o $@ test_ptr.c ptr.c dnsparse.c
+
 test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
 	$(HOSTCC) -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 		$(STD) $(WARN) -o $@ test_dnsparse.c dnsparse.c
@@ -53,6 +69,6 @@ test_dnsparse: test_dnsparse.c dnsparse.c dnsparse.h
 
 
 clean:
-	rm -f connstats test_dnsparse test_store test_seen test_ident test_doh test_flowset *.o
+	rm -f connstats test_dnsparse test_store test_seen test_ident test_doh test_flowset test_sni test_label test_ptr *.o
 
 .PHONY: all test clean

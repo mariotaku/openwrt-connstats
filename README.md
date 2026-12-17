@@ -16,7 +16,7 @@ luci-app-connstats/         LuCI app (JS views, menu, rpcd ACL)
 
 Add it to a buildroot with `src-link connstats /path/to/this/repo` in `feeds.conf`, then `./scripts/feeds update connstats && ./scripts/feeds install -a -p connstats`.
 
-Host-side unit tests (DNS reply parser, device tables, persistence, relabelling, and device identity): `make -C connstats/src test`.
+Host-side unit tests (DNS reply parser, device tables, persistence, relabelling, device identity, resolver labels, label priority, the TLS ClientHello parser and its reassembly, reverse DNS, and the name map files), built with AddressSanitizer and UBSan: `make -C connstats/src test`.
 
 ## Decisions
 
@@ -61,12 +61,56 @@ Conntrack only knows IP addresses. To label destinations with the name the clien
 - The output chain catches replies of dnsmasq, the forward chain catches replies for clients that use an outside resolver. UDP only.
 - The daemon reads the NFLOG group over a plain `AF_NETLINK/NETLINK_NETFILTER` socket (about 100 lines in `nflog.c`) rather than libnetfilter-log, which would add roughly 20 KB and two dependencies for nothing. Only DNS replies ever reach userspace.
 - `dnsparse.c` parses the reply with `dn_expand()` from libc. Every A/AAAA record whose owner name leads back to the first question name through the CNAME records is mapped to that question name. Unrelated records are ignored.
-- The mapping is kept per client and globally, each bounded to 4096 entries (LRU) with a 24 h maximum age regardless of TTL. It is held in memory only. A destination is labelled with the name that device looked up for that IP, else the global mapping, else the name of the device's most recently seen row that already lists that IP among its remote IPs, else the IP. The third step matters because the rows outlive the map: after a restart (the map is empty, the rows are loaded) or once an entry has aged out, a flow that is still open would otherwise be counted under its bare address next to its own named row.
+- The mapping is kept per client and globally, each bounded to 4096 entries (LRU) with a 24 h maximum age regardless of TTL. It is saved and restored across daemon restarts, see "Name map persistence". A destination is labelled by the priority in "Label priority"; when none of those names applies, with the name of the device's most recently seen row that already lists that IP among its remote IPs, else the IP. The third step matters because the rows outlive the map: after a restart (the map is empty, the rows are loaded) or once an entry has aged out, a flow that is still open would otherwise be counted under its bare address next to its own named row.
 - A label is fixed when the row is created, so a flow that was already open when the daemon started, or that was opened from the device's own DNS cache, first appears as a bare IP. Such rows are renamed later, see "Relabelling of bare-IP destinations".
 
 ### DNS-bypass flag
 
-Informational, per device, with a reason: a flow to port 53 of anything other than the router's own address, a flow to port 853, or a flow to port 443 of a DoH resolver address. The built-in list has ten well-known ones (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 149.112.112.112, 208.67.222.222, 208.67.220.220, 94.140.14.14, 94.140.15.15). `list doh_server '<IPv4>'` adds addresses to it, and `option doh_builtin '0'` drops the built-in list so that only the `doh_server` entries count. An entry that is not a plain IPv4 address is ignored and logged at info level, and at most 64 entries are kept. The list is read again on reload. The flag is set once seen and cleared only by a reset.
+Informational, per device, with a reason: a flow to port 53 of anything other than the router's own address, a flow to port 853, or a flow to port 443 of a DoH resolver address. The built-in list has twenty well-known public resolver addresses, each with a name, see "Known resolvers". `list doh_server '<IPv4>'` or `list doh_server '<IPv4> <name>'` adds addresses to it, and `option doh_builtin '0'` drops the built-in list so that only the `doh_server` entries count. An entry that is not a plain IPv4 address is ignored and logged at info level, and at most 64 entries are kept. The list is read again on reload. The flag is set once seen and cleared only by a reset.
+
+### Label priority
+
+The label of a destination (the first part of the row key) is, for a device and a remote IPv4 address, the first of:
+
+1. The DNS name that device itself looked up for the address (then the global DNS map, filled from every client's answers).
+2. The TLS server name (SNI) seen in a ClientHello of that device to the address (then the global SNI map), see "TLS server names".
+3. The name of the well-known public resolver that owns the address, see "Known resolvers".
+
+Else the row is labelled with the bare address, and later sweeps may name it from any of the three (and from the device's own named rows that list the address). The rule is the same when a row is created, when a DNS answer or a ClientHello arrives for a row that is still a bare address, and in the periodic sweep of "Relabelling of bare-IP destinations": a bare row is renamed or merged in the same way whichever source supplied the name. A row that already has a name is never renamed by a lower priority source. A reverse DNS (PTR) name is never a label, see "Reverse DNS hint".
+
+Limits: the SNI map has one name per (device, address), the last one seen. For an address that serves many names without the device having looked any of them up through the router (DoH, a hardcoded resolver), a row created from an older SNI of that address can carry a name that is not the one of a later flow. A global map entry is filled by any LAN client, so a device can influence the label another device gets as a fallback; the per-device map is consulted first.
+
+### Known resolvers
+
+`dohlist.c` holds a table of well-known public IPv4 resolvers with a name per address: 1.1.1.1 and 1.0.0.1 (one.one.one.one), 1.1.1.2 and 1.0.0.2 (security.cloudflare-dns.com), 1.1.1.3 and 1.0.0.3 (family.cloudflare-dns.com), 8.8.8.8 and 8.8.4.4 (dns.google), 9.9.9.9 and 149.112.112.112 (dns.quad9.net), 9.9.9.10 and 149.112.112.10 (dns10.quad9.net), 9.9.9.11 and 149.112.112.11 (dns11.quad9.net), 208.67.222.222 (resolver1.opendns.com), 208.67.220.220 (resolver2.opendns.com), 94.140.14.14 and 94.140.15.15 (dns.adguard-dns.com), 223.5.5.5 and 223.6.6.6 (dns.alidns.com). These are the same addresses the DNS-bypass flag treats as DoH resolvers. A row to one of them that has no name from DNS or SNI is labelled with the resolver's name, so port 53 and 853 flows to them no longer show as bare IPs.
+
+A `doh_server` entry may carry a name after the address, separated by blanks: `list doh_server '192.0.2.53 dns.example.com'`. The name (letters, digits, `-`, `_`, `.`, at most 63 bytes, lower cased) is the label for rows to that address and overrides a built-in name for the same address. An entry without a name works as before (DoH flag only). An invalid name is ignored and logged, and the address is kept. The table is held as 16 byte addresses (IPv4 v4-mapped) so IPv6 resolvers can be added to it later.
+
+### TLS server names (SNI)
+
+Many destinations never go through the router's DNS: a device that uses DoH, or one with hardcoded addresses, or a flow that was opened before the daemon had seen its DNS answer. Their TLS ClientHello names the server, so it is copied to the daemon too:
+
+- A second nft rule in the forward drop-in only (never the output chain), written next to the DNS rule by the init script: `iifname { "br-lan" } meta nfproto ipv4 meta l4proto tcp th dport { 443, 8883 } ct original packets 3-8 @ih,0,16 0x1603 log group 54 snaplen 1600`. It copies only packets that enter from a LAN interface (the devices of the `lan_interface` networks, resolved when the service starts; if none is known yet the `iifname` match is left out and the daemon discards anything that is not LAN to WAN), go to tcp port 443 or 8883, are among the first eight packets of the connection in the original direction (SYN, ACK, then the hello; on the test router every hello was packet 3 or 4, and a few percent arrived between 6 and 10, with TCP fast open or early data) and whose payload starts with a TLS handshake record (0x16 0x03). Nothing else is captured: no later data, no responses, no UDP. A segment is copied whole (snaplen 1600) because a ClientHello with post-quantum key shares is about 1.8 KB and spans two segments.
+- `sni` (default `1`) switches the capture off, `sni_group` (default `54`, must differ from `nflog_group`) is its NFLOG group. They are UCI options only, not in the LuCI form. The rule is removed from the firewall when `sni` is `0`.
+- `tls.c` is a minimal ClientHello parser adapted from sniproxy, see "Credit". It checks every length against the bytes that are there (the input is whatever a LAN client sent), accepts only host names made of letters, digits, `-`, `_` and `.`, lower cases them, drops a trailing dot, and rejects names that are only digits and dots (an IP literal is not a server name).
+- `sni.c` reassembles at most two TCP segments per flow: a hello that is cut by the end of the segment is kept (16 flows at a time, oldest dropped first, a copy of at most 2 KB each, so at most 32 KB) until the next segment in sequence arrives, or for 2 s. The stream key is a 5-tuple of 16 byte addresses and the segment handling does not look at the IP version; only the IPv4 packet front end is written.
+- A name found goes into the SNI maps (per client and global, 4096 entries each, 24 h, as the DNS maps), and a row of that device that is still a bare address is renamed at once.
+
+What it does not see: Encrypted Client Hello (the outer name, often a shared front such as `cloudflare-ech.com`, is what is visible and what is used when nothing with higher priority names the address), QUIC and HTTP/3 (UDP), connections to other ports, a hello split over more than two segments or over several TLS records, fragmented IP packets, IPv6, and flows whose hello was exchanged before the rule existed. A flow offloaded by the firewall is not seen either.
+
+### Reverse DNS hint
+
+For destinations that are still a bare address after all of the above, the daemon asks the router's own resolver (127.0.0.1:53, so dnsmasq and what it forwards to) for the PTR record:
+
+- A non-blocking UDP socket on uloop, one query per second at most, at most 500 per 24 hours, at most four in flight, three seconds timeout. A bare row found by the periodic sweep is queued; nothing waits on the answer.
+- Answers are cached per address: a positive answer for its TTL clamped to 300 s .. 24 h, "no name" (NXDOMAIN, no record) for an hour, a timeout or server failure for ten minutes. 512 entries; a full cache evicts the answer that goes stale first, and requests not answered yet are never evicted. A PTR name is cut at 120 bytes and dropped unless it consists of letters, digits, `-`, `_` and `.`.
+- It is a hint: the name is unverified (whoever controls the reverse zone of an address can claim anything there) and is a separate field. It is never the label and never a merge key. ubus `top` rows whose label is a bare address carry `ptr` when it is known, and the LuCI device page shows it as a small muted line under the address with the tooltip "reverse DNS (not verified)".
+- Privacy: the query for a public address goes to whatever dnsmasq forwards to, as any reverse lookup would. `option ptr '0'` switches the feature off (UCI only).
+- ubus `status` reports `ptr_entries`, `ptr_queries`, `ptr_answers`, `ptr_names`, `ptr_timeouts` and `ptr_budget_left`. The reverse name is built in one function (`rev_name` in `ptr.c`, and its inverse next to it) so that `ip6.arpa` can be added with IPv6 support.
+
+### Name map persistence
+
+The per-client and global DNS maps and the SNI maps are saved to `/tmp/connstats/dnsmap` every `save_interval` and on stop, and loaded at start. Each line is `<kind> <client> <address, 32 hex digits> <expiry> <name>`, oldest first, with an absolute unix expiry time (the entry's last refresh plus the 24 h maximum age; the monotonic clock the maps use restarts with the system, so it cannot be saved). At load, entries that have expired are dropped, an expiry further away than 24 h is cut to 24 h, and a line that does not parse is skipped. At most 2048 entries per table (the most recent) are written, so the file is at most 8192 lines, about 600 KB in the worst case, normally far less; it is written to a temporary file and renamed, mode 0600. A missing file or one with another header is an empty map. The PTR cache is not saved. After a restart a flow that was opened from a name looked up before it is labelled from the loaded map instead of showing a bare address. The file is in `/tmp`, so it does not survive a reboot (where the maps would be stale anyway); `persist_path` does not apply to it.
 
 ### Aggregation and bounds
 
@@ -146,7 +190,7 @@ State is written to `/tmp/connstats/state` every `save_interval` (300 s) and on 
 
 ### ubus interface
 
-The `connstats` object has the methods `status`, `devices`, `top`, `ports`, `reset` and `seen`.
+The `connstats` object has the methods `status`, `devices`, `top`, `ports`, `reset` and `seen`. `top` rows whose label is a bare IPv4 address carry `ptr` (reverse DNS name, unverified) when one is known. `status` reports `sni_packets`, `sni_hellos`, `sni_names`, `sni_reassembled`, `sni_dropped`, `sni_entries` and `name_map_memory` besides the counters named elsewhere; its `memory_estimate` now includes the name maps, the SNI reassembly table and the PTR cache.
 
 `seen` takes no arguments and returns `{ "devices": [ { "mac", "ip", "last_seen", "age", "name" } ] }` for every entry of the presence map: `mac` is the identity MAC, or the address with `no_mac: true` for an address-keyed device, `last_seen` is unix time and `age` the seconds since, at the time of the call, and `name` (only when there is one) the last known name of the device. An address-keyed touch folded into a MAC entry shows up as that MAC entry; there is nothing else to see of it. The `devices` method adds `last_present` (unix time, from the same map) to each row that has an entry; its `last_seen` keeps meaning the last time traffic was counted. `status` reports `seen_devices`.
 
@@ -160,4 +204,4 @@ Today's table lives in memory as before. At local midnight the daemon writes the
 
 ## Credit
 
-The conntrack engine (`ct.c`, `neigh.c`) is derived from nlbwmon, Copyright (c) 2016-2017 Jo-Philipp Wich, ISC licence. The rest of connstats is under the same licence. See [LICENSE](LICENSE).
+The conntrack engine (`ct.c`, `neigh.c`) is derived from nlbwmon, Copyright (c) 2016-2017 Jo-Philipp Wich, ISC licence. The TLS ClientHello parser (`tls.c`, `tls.h`) is adapted from [sniproxy](https://github.com/dlundquist/sniproxy) `src/tls.c`, Copyright (c) 2011 and 2012 Dustin Lundquist, BSD 2-clause licence; the notice is kept in the file and in [LICENSE](LICENSE). The rest of connstats is under the ISC licence. See [LICENSE](LICENSE).

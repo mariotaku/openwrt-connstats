@@ -31,4 +31,19 @@ struct dns_result {
  */
 int dns_parse_reply(const uint8_t *pkt, size_t len, struct dns_result *res);
 
+struct dns_ptr_result {
+	char qname[DNS_MAXNAME];	/* the question, lower case, no trailing dot */
+	int rcode;			/* DNS response code */
+	char name[DNS_MAXNAME];		/* the PTR target, lower case, if found */
+	uint32_t ttl;
+};
+
+/*
+ * Parse the reply to a single-question PTR query. Returns 1 when a PTR record
+ * whose owner leads back to the question name (directly or through CNAMEs, as
+ * RFC 2317 delegations do) was found, 0 for a valid reply without one (NXDOMAIN,
+ * no data, other error: see rcode), -1 when the packet is not a usable reply.
+ */
+int dns_parse_ptr(const uint8_t *pkt, size_t len, struct dns_ptr_result *res);
+
 #endif

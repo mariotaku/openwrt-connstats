@@ -31,6 +31,9 @@
 #include "dohlist.h"
 #include "nflog.h"
 #include "dnsmap.h"
+#include "label.h"
+#include "sni.h"
+#include "ptr_io.h"
 #include "store.h"
 #include "seen.h"
 #include "neigh.h"
@@ -38,7 +41,7 @@
 
 struct cs_config cfg;
 unsigned long cs_stat_ct_events, cs_stat_ct_dumps, cs_stat_flows;
-unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers;
+unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers, cs_stat_sni_pkts;
 
 struct ubus_context *cs_ubus_ctx;
 int cs_ubus_init(void);
@@ -52,7 +55,8 @@ struct subnet {
 static struct subnet subnets[MAX_SUBNETS];
 static int n_subnets;
 static time_t started;
-static int nflog_active_group = -1;
+static int nflog_active_group = -1, sni_active_group = -1;
+static bool ptr_active;
 
 static struct uloop_timeout refresh_timer, save_timer, persist_timer;
 static struct uloop_fd sig_fd;
@@ -253,7 +257,7 @@ on_flow(const struct ct_flow *f)
 		add_bypass(d, BYP_DOH, "doh", f->dst);
 
 	if (remote) {
-		const char *label = dnsmap_lookup4(f->src, f->dst, cs_mono());
+		const char *label = label_lookup(f->src, f->dst, cs_mono());
 		char ipb[INET_ADDRSTRLEN];
 
 		if (!label) {
@@ -366,6 +370,18 @@ opt_int(struct uci_section *s, const char *name, int def, int min, int max)
 	return n;
 }
 
+static bool
+opt_bool(struct uci_section *s, const char *name, bool def)
+{
+	const char *v = uci_lookup_option_string(s->package->ctx, s, name);
+
+	if (!v)
+		return def;
+
+	return !(!strcmp(v, "0") || !strcmp(v, "no") || !strcmp(v, "off") ||
+	         !strcmp(v, "false") || !strcmp(v, "disabled"));
+}
+
 static void
 add_sel(const char *s)
 {
@@ -467,6 +483,9 @@ cfg_load(void)
 	ident_set_lease_path(CS_LEASE_FILE);
 	cfg.refresh_interval = 30;
 	cfg.nflog_group = 53;
+	cfg.sni = true;
+	cfg.sni_group = 54;
+	cfg.ptr = true;
 	cfg.max_devices = 256;
 	cfg.max_dest = 512;
 	cfg.save_interval = 300;
@@ -541,6 +560,9 @@ cfg_load(void)
 
 	cfg.refresh_interval = opt_int(s, "refresh_interval", 30, 5, 3600);
 	cfg.nflog_group = opt_int(s, "nflog_group", 53, 0, 65535);
+	cfg.sni_group = opt_int(s, "sni_group", 54, 0, 65535);
+	cfg.sni = opt_bool(s, "sni", true);
+	cfg.ptr = opt_bool(s, "ptr", true);
 	cfg.max_devices = opt_int(s, "max_devices", 256, 1, 4096);
 	cfg.max_dest = opt_int(s, "max_dest_per_device", 512, 8, 8192);
 	cfg.save_interval = opt_int(s, "save_interval", 300, 30, 86400);
@@ -612,7 +634,7 @@ cfg_load(void)
 static const char *
 sweep_lookup(uint32_t client, uint32_t rip, void *ctx UNUSED)
 {
-	return dnsmap_lookup4(client, rip, cs_mono());
+	return label_lookup(client, rip, cs_mono());
 }
 
 /* ---- timers --------------------------------------------------------- */
@@ -627,6 +649,10 @@ do_save(void)
 
 	if (err)
 		fprintf(stderr, "connstats: cannot save %s: %s\n", CS_STATE_FILE, strerror(-err));
+
+	err = dnsmap_save(CS_DNSMAP_FILE, cs_mono(), time(NULL));
+	if (err < 0)
+		fprintf(stderr, "connstats: cannot save %s: %s\n", CS_DNSMAP_FILE, strerror(-err));
 }
 
 /* Fold the IP-keyed rows whose address resolves to a MAC identity by now
@@ -734,6 +760,7 @@ refresh_cb(struct uloop_timeout *t)
 	else
 		cs_stat_ct_dumps++;
 
+	sni_gc(cs_mono());
 	ident_poll();
 	seen_from_neigh();
 	seen_expire(time(NULL), drop_router);
@@ -788,6 +815,62 @@ setup_nflog(void)
 	else {
 		nflog_active_group = cfg.nflog_group;
 	}
+}
+
+static void
+setup_sni(void)
+{
+	int err;
+
+	if (!cfg.sni || cfg.sni_group == cfg.nflog_group) {
+		if (cfg.sni)
+			fprintf(stderr, "connstats: sni_group must differ from nflog_group, "
+			        "TLS server names are off\n");
+
+		nflog_sni_close();
+		sni_active_group = -1;
+		return;
+	}
+
+	if (sni_active_group == cfg.sni_group)
+		return;
+
+	/* a full segment: a ClientHello with post-quantum key shares is 1.8 KB */
+	err = nflog_sni_open(cfg.sni_group, 1600);
+
+	if (err) {
+		fprintf(stderr, "connstats: NFLOG group %d unavailable: %s "
+		        "(TLS server names are not read)\n", cfg.sni_group, strerror(-err));
+		sni_active_group = -1;
+	}
+	else {
+		sni_active_group = cfg.sni_group;
+	}
+}
+
+static void
+setup_ptr(void)
+{
+	int err;
+
+	if (!cfg.ptr) {
+		ptr_io_close();
+		store_bare_hook = NULL;
+		ptr_active = false;
+		return;
+	}
+
+	if (ptr_active)
+		return;
+
+	err = ptr_io_open();
+	if (err) {
+		fprintf(stderr, "connstats: reverse DNS socket: %s\n", strerror(-err));
+		return;
+	}
+
+	store_bare_hook = ptr_io_want;
+	ptr_active = true;
 }
 
 /* close the finished day: history file, then start an empty table */
@@ -856,6 +939,8 @@ sighup_cb(struct uloop_fd *fd, unsigned int events UNUSED)
 
 	store_purge(store_main(), cs_selected);
 	setup_nflog();
+	setup_sni();
+	setup_ptr();
 	subnets_refresh();
 	ident_poll();		/* a new lease file path or DoH list applies now */
 	leases_apply();
@@ -954,6 +1039,15 @@ main(int argc, char **argv)
 
 	history_prune();
 
+	/* the names devices looked up before a restart: flows that were opened
+	 * then are labelled from them instead of showing a bare address */
+	{
+		int n = dnsmap_load(CS_DNSMAP_FILE, cs_mono(), time(NULL));
+
+		if (n >= 0)
+			cs_log_info("restored %d name map entries", n);
+	}
+
 	err = ct_connect(1024 * 1024, on_flow);
 	if (err) {
 		fprintf(stderr, "connstats: conntrack netlink: %s\n", strerror(-err));
@@ -961,6 +1055,8 @@ main(int argc, char **argv)
 	}
 
 	setup_nflog();
+	setup_sni();
+	setup_ptr();
 
 	midnight_timer.cb = midnight_cb;
 	refresh_timer.cb = refresh_cb;
@@ -987,6 +1083,8 @@ main(int argc, char **argv)
 		store_save(store_main(), cfg.persist_path, cur_day);
 
 	nflog_close();
+	nflog_sni_close();
+	ptr_io_close();
 	ct_close();
 	ubus_free(cs_ubus_ctx);
 	uloop_done();

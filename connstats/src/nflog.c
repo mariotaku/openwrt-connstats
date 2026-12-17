@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: ISC */
 /*
- * NFLOG reader. Only DNS replies (udp sport 53) reach us, see the nft
- * drop-ins written by the init script. We speak raw nfnetlink instead of
- * linking libnetfilter_log.
+ * NFLOG readers, one socket per group: the DNS group gets the replies (udp
+ * sport 53), the SNI group the first packets of client TLS streams (tcp port
+ * 443 and 8883), see the nft drop-ins written by the init script. We speak
+ * raw nfnetlink instead of linking libnetfilter_log.
  */
 
 #include <errno.h>
@@ -20,10 +21,21 @@
 #include "connstats.h"
 #include "dnsparse.h"
 #include "dnsmap.h"
+#include "label.h"
+#include "sni.h"
 #include "store.h"
 #include "nflog.h"
 
-static struct uloop_fd ufd = { .fd = -1 };
+struct nfl {
+	struct uloop_fd ufd;
+	void (*packet)(const uint8_t *ip, size_t len);
+};
+
+static void handle_packet(const uint8_t *ip, size_t len);
+static void handle_sni_packet(const uint8_t *ip, size_t len);
+
+static struct nfl dns_nfl = { .ufd = { .fd = -1 }, .packet = handle_packet };
+static struct nfl sni_nfl = { .ufd = { .fd = -1 }, .packet = handle_sni_packet };
 static uint8_t rxbuf[32768];
 
 static void
@@ -94,8 +106,44 @@ handle_packet(const uint8_t *ip, size_t len)
 	handle_dns(dst, ip + ihl + 8, ulen);
 }
 
+/* A TLS ClientHello of a LAN client going out: its server name labels the
+ * address for that client (and globally, as a weaker fallback). A row that
+ * is still a bare address is renamed at once; the conntrack NEW event that
+ * created it comes before the hello, so this is the usual case. */
 static void
-handle_msgs(uint8_t *buf, size_t len)
+handle_sni_packet(const uint8_t *ip, size_t len)
+{
+	static struct sni_hit hit;
+	time_t now = cs_mono();
+	const char *name;
+	uint32_t src, dst;
+
+	if (len < 20)
+		return;
+
+	memcpy(&src, ip + 12, 4);
+	memcpy(&dst, ip + 16, 4);
+	src = ntohl(src);
+	dst = ntohl(dst);
+
+	/* the rule is for LAN to WAN; port forwards and the like are not ours */
+	if (!cs_is_lan(src) || cs_is_lan(dst))
+		return;
+
+	cs_stat_sni_pkts++;
+
+	if (!sni_packet(ip, len, now, &hit))
+		return;
+
+	dnsmap_add_sni4(hit.client, hit.server, hit.name, now);
+
+	name = label_lookup(hit.client, hit.server, now);
+	if (name)
+		store_relabel_ip(hit.client, hit.server, name);
+}
+
+static void
+handle_msgs(struct nfl *nf, uint8_t *buf, size_t len)
 {
 	struct nlmsghdr *h;
 
@@ -122,7 +170,7 @@ handle_msgs(uint8_t *buf, size_t len)
 				break;
 
 			if ((a->type & 0x7fff) == NFULA_PAYLOAD)
-				handle_packet(p + sizeof(*a), a->len - sizeof(*a));
+				nf->packet(p + sizeof(*a), a->len - sizeof(*a));
 
 			alen -= (a->len + 3) & ~3u;
 			p += (a->len + 3) & ~3u;
@@ -136,6 +184,7 @@ handle_msgs(uint8_t *buf, size_t len)
 static void
 nflog_read(struct uloop_fd *fd, unsigned int events UNUSED)
 {
+	struct nfl *nf = container_of(fd, struct nfl, ufd);
 	ssize_t n;
 
 	for (;;) {
@@ -152,7 +201,7 @@ nflog_read(struct uloop_fd *fd, unsigned int events UNUSED)
 			break;
 		}
 
-		handle_msgs(rxbuf, n);
+		handle_msgs(nf, rxbuf, n);
 	}
 }
 
@@ -193,8 +242,18 @@ send_config(int fd, int group, uint16_t type, const void *attrs, size_t alen, ui
 	}
 }
 
-int
-nflog_open(int group, int snaplen)
+static void
+close_group(struct nfl *nf)
+{
+	if (nf->ufd.fd >= 0) {
+		uloop_fd_delete(&nf->ufd);
+		close(nf->ufd.fd);
+		nf->ufd.fd = -1;
+	}
+}
+
+static int
+open_group(struct nfl *nf, int group, int snaplen)
 {
 	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
 	struct {
@@ -208,7 +267,7 @@ nflog_open(int group, int snaplen)
 	} __attribute__((packed)) a;
 	int fd, err, rcv = 256 * 1024;
 
-	nflog_close();
+	close_group(nf);
 
 	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
 	if (fd < 0)
@@ -247,9 +306,9 @@ nflog_open(int group, int snaplen)
 	if (err)
 		goto fail;
 
-	ufd.cb = nflog_read;
-	ufd.fd = fd;
-	if (uloop_fd_add(&ufd, ULOOP_READ)) {
+	nf->ufd.cb = nflog_read;
+	nf->ufd.fd = fd;
+	if (uloop_fd_add(&nf->ufd, ULOOP_READ)) {
 		err = -errno;
 		goto fail;
 	}
@@ -258,16 +317,11 @@ nflog_open(int group, int snaplen)
 
 fail:
 	close(fd);
-	ufd.fd = -1;
+	nf->ufd.fd = -1;
 	return err;
 }
 
-void
-nflog_close(void)
-{
-	if (ufd.fd >= 0) {
-		uloop_fd_delete(&ufd);
-		close(ufd.fd);
-		ufd.fd = -1;
-	}
-}
+int nflog_open(int group, int snaplen) { return open_group(&dns_nfl, group, snaplen); }
+void nflog_close(void) { close_group(&dns_nfl); }
+int nflog_sni_open(int group, int snaplen) { return open_group(&sni_nfl, group, snaplen); }
+void nflog_sni_close(void) { close_group(&sni_nfl); sni_clear(); }

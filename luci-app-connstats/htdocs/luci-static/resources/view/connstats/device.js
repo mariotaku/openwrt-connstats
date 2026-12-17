@@ -26,7 +26,10 @@ function destTable(rows, empty) {
 
 	cbi_update_table(table, (rows || []).map(function(e) {
 		return [
-			[ String(e.label).toLowerCase(), e.label ],
+			[ String(e.label).toLowerCase(), e.ptr ? E('div', {}, [
+				e.label,
+				E('div', { 'style': 'opacity:.6;font-size:85%', 'title': _('reverse DNS (not verified)') }, e.ptr)
+			]) : e.label ],
 			[ '%s/%05d'.format(e.proto, e.port), '%s/%d'.format(e.proto, e.port) ],
 			[ String(e.conns || 0), '%d'.format(e.conns || 0) ],
 			[ String(e.bytes_out || 0), cs.bytes(e.bytes_out) ],

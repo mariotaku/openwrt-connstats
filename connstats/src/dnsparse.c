@@ -183,3 +183,94 @@ dns_parse_reply(const uint8_t *pkt, size_t len, struct dns_result *res)
 
 	return res->n;
 }
+
+int
+dns_parse_ptr(const uint8_t *pkt, size_t len, struct dns_ptr_result *res)
+{
+	static struct cname cn[MAX_CNAME];
+	int ncn = 0, i, found = 0;
+	unsigned int an, flags;
+	size_t off = 12, next;
+	char name[DNS_MAXNAME];
+	int nptr = 0;
+	static struct {
+		char owner[DNS_MAXNAME], target[DNS_MAXNAME];
+		uint32_t ttl;
+	} ptrs[4];
+
+	res->qname[0] = 0;
+	res->name[0] = 0;
+	res->rcode = 0;
+	res->ttl = 0;
+
+	if (len < 12)
+		return -1;
+
+	flags = rd16(pkt + 2);
+	an = rd16(pkt + 6);
+
+	if (!(flags & 0x8000) || ((flags >> 11) & 0xf) != 0)
+		return -1;
+
+	if (rd16(pkt + 4) != 1)
+		return -1;
+
+	res->rcode = flags & 0xf;
+
+	if (get_name(pkt, len, off, res->qname, &next) || next + 4 > len || !res->qname[0])
+		return -1;
+
+	off = next + 4;
+
+	for (i = 0; i < (int)an; i++) {
+		unsigned int type, rdlen;
+		uint32_t ttl;
+		size_t rdoff;
+
+		if (get_name(pkt, len, off, name, &next))
+			break;
+
+		if (next + 10 > len)
+			break;
+
+		type = rd16(pkt + next);
+		ttl = rd32(pkt + next + 4);
+		rdlen = rd16(pkt + next + 8);
+		rdoff = next + 10;
+
+		if (rdoff + rdlen > len)
+			break;
+
+		if (type == ns_t_cname && ncn < MAX_CNAME) {
+			size_t dummy;
+
+			if (get_name(pkt, len, rdoff, cn[ncn].target, &dummy))
+				break;
+
+			strcpy(cn[ncn].owner, name);
+			ncn++;
+		}
+		else if (type == ns_t_ptr && nptr < 4) {
+			size_t dummy;
+
+			if (get_name(pkt, len, rdoff, ptrs[nptr].target, &dummy))
+				break;
+
+			strcpy(ptrs[nptr].owner, name);
+			ptrs[nptr].ttl = ttl;
+			nptr++;
+		}
+
+		off = rdoff + rdlen;
+	}
+
+	for (i = 0; i < nptr && !found; i++) {
+		if (ptrs[i].target[0] && leads_to(cn, ncn, res->qname, ptrs[i].owner)) {
+			strcpy(res->name, ptrs[i].target);
+			res->ttl = ptrs[i].ttl;
+			found = 1;
+		}
+	}
+
+	return found;
+}

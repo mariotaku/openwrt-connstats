@@ -14,6 +14,7 @@
 
 #define CS_STATE_DIR   "/tmp/connstats"
 #define CS_STATE_FILE  "/tmp/connstats/state"
+#define CS_DNSMAP_FILE "/tmp/connstats/dnsmap"
 #define CS_LEASE_FILE  "/tmp/dhcp.leases"
 
 struct cs_config {
@@ -25,6 +26,9 @@ struct cs_config {
 	char lan[8][32];
 	int refresh_interval;
 	int nflog_group;
+	bool sni;			/* capture TLS server names */
+	int sni_group;
+	bool ptr;			/* reverse DNS hints */
 	int max_devices;
 	int max_dest;
 	int save_interval;
@@ -55,6 +59,6 @@ int cs_n_subnets(void);
 void cs_subnet_str(int i, char *buf, size_t len);
 time_t cs_started(void);
 extern unsigned long cs_stat_ct_events, cs_stat_ct_dumps, cs_stat_flows;
-extern unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers;
+extern unsigned long cs_stat_nflog_pkts, cs_stat_dns_answers, cs_stat_sni_pkts;
 
 #endif

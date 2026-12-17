@@ -6,3 +6,6 @@ connstats/src/test_seen
 connstats/src/test_ident
 connstats/src/test_doh
 connstats/src/test_flowset
+connstats/src/test_sni
+connstats/src/test_label
+connstats/src/test_ptr

@@ -85,6 +85,10 @@ int store_relabel_ip(uint32_t client, uint32_t rip, const char *name);
 typedef const char *(*relabel_lookup_fn)(uint32_t client, uint32_t rip, void *ctx);
 int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
 
+/* called by the sweep for every address that still has no name in today's
+ * table (the reverse DNS lookup hooks in here) */
+extern void (*store_bare_hook)(uint32_t rip);
+
 extern unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
 size_t store_bare_index_count(void);
 

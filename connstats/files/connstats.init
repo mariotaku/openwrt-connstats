@@ -16,6 +16,30 @@ load_cfg() {
 	config_load connstats
 	config_get_bool enabled main enabled 1
 	config_get group main nflog_group 53
+	config_get_bool sni main sni 1
+	config_get sni_group main sni_group 54
+	lan_ifaces=
+	config_list_foreach main lan_interface add_lan_iface
+	[ -n "$lan_ifaces" ] || lan_ifaces=lan
+}
+
+add_lan_iface() {
+	lan_ifaces="$lan_ifaces $1"
+}
+
+# "iifname { "br-lan", ... }" for the LAN interfaces that have a device now, or
+# nothing (the daemon then discards anything that is not LAN to WAN itself)
+lan_iif() {
+	local i dev list=
+
+	. /lib/functions/network.sh
+	for i in $lan_ifaces; do
+		dev=
+		network_get_device dev "$i"
+		[ -n "$dev" ] && list="${list:+$list, }\"$dev\""
+	done
+
+	[ -n "$list" ] && echo "iifname { $list }"
 }
 
 fw_reload() {
@@ -24,13 +48,27 @@ fw_reload() {
 
 # prints "changed" if a rule file was created or modified
 gen_rules() {
-	local ch rule changed=
+	local ch rule sni_rule changed=
 	rule="meta nfproto ipv4 udp sport 53 log group $group snaplen 512"
+
+	# TLS ClientHello of LAN clients (forward chain only): the first segments
+	# of a stream, packets 3 to 8 in on the original side (SYN, ACK, hello),
+	# with the TLS handshake record type in the first payload bytes. A
+	# post-quantum hello needs the whole 1500 byte segment.
+	sni_rule="$(lan_iif) meta nfproto ipv4 meta l4proto tcp th dport { 443, 8883 } ct original packets 3-8 @ih,0,16 0x1603 log group $sni_group snaplen 1600"
+	sni_rule="$(echo $sni_rule)"
 
 	mkdir -p "$NFTDIR"
 	for ch in forward output; do
-		if [ "$(cat "$NFTDIR/$ch.nft" 2>/dev/null)" != "$rule" ]; then
-			echo "$rule" > "$NFTDIR/$ch.nft.new" && mv "$NFTDIR/$ch.nft.new" "$NFTDIR/$ch.nft"
+		local want="$rule"
+
+		if [ "$ch" = forward ] && [ "$sni" = 1 ] && [ "$sni_group" != "$group" ]; then
+			want="$rule
+$sni_rule"
+		fi
+
+		if [ "$(cat "$NFTDIR/$ch.nft" 2>/dev/null)" != "$want" ]; then
+			echo "$want" > "$NFTDIR/$ch.nft.new" && mv "$NFTDIR/$ch.nft.new" "$NFTDIR/$ch.nft"
 			changed=1
 		fi
 	done

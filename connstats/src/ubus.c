@@ -11,6 +11,8 @@
 
 #include "connstats.h"
 #include "dnsmap.h"
+#include "ptr.h"
+#include "sni.h"
 #include "store.h"
 #include "ident.h"
 #include "history.h"
@@ -95,19 +97,37 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u32(&b, "destinations", store_ndest_total(store_main()));
 	blobmsg_add_u32(&b, "dns_entries", dnsmap_count_client());
 	blobmsg_add_u32(&b, "dns_global_entries", dnsmap_count_global());
-	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem() + seen_mem());
+	blobmsg_add_u64(&b, "memory_estimate", store_mem(store_main()) + flowset_mem() + seen_mem() +
+	                dnsmap_mem() + sni_mem() + ptr_mem());
+	blobmsg_add_u64(&b, "name_map_memory", dnsmap_mem());
+	blobmsg_add_u32(&b, "sni_entries", dnsmap_count_sni());
+	blobmsg_add_u32(&b, "sni_global_entries", dnsmap_count_sni_global());
+	blobmsg_add_u32(&b, "ptr_entries", ptr_count());
+	blobmsg_add_u64(&b, "ptr_queries", ptr_stat_sent);
+	blobmsg_add_u64(&b, "ptr_answers", ptr_stat_answers);
+	blobmsg_add_u64(&b, "ptr_names", ptr_stat_names);
+	blobmsg_add_u64(&b, "ptr_timeouts", ptr_stat_timeouts);
+	blobmsg_add_u32(&b, "ptr_budget_left", ptr_budget_left(cs_mono()));
 	blobmsg_add_u32(&b, "seen_devices", seen_count());
 	blobmsg_add_u64(&b, "conntrack_events", cs_stat_ct_events);
 	blobmsg_add_u64(&b, "conntrack_dumps", cs_stat_ct_dumps);
 	blobmsg_add_u64(&b, "flows", cs_stat_flows);
 	blobmsg_add_u64(&b, "nflog_packets", cs_stat_nflog_pkts);
 	blobmsg_add_u64(&b, "dns_answers", cs_stat_dns_answers);
+	blobmsg_add_u64(&b, "sni_packets", cs_stat_sni_pkts);
+	blobmsg_add_u64(&b, "sni_hellos", sni_stat_hellos);
+	blobmsg_add_u64(&b, "sni_names", sni_stat_names);
+	blobmsg_add_u64(&b, "sni_reassembled", sni_stat_reassembled);
+	blobmsg_add_u64(&b, "sni_dropped", sni_stat_dropped);
 	blobmsg_add_u64(&b, "relabelled_rows", store_stat_relabelled);
 	blobmsg_add_u64(&b, "relabel_merged_rows", store_stat_merged);
 	blobmsg_add_u64(&b, "folded_ghost_rows", store_stat_folded);
 	blobmsg_add_u64(&b, "flows_remembered", flowset_count());
 	blobmsg_add_u32(&b, "bare_ip_index", store_bare_index_count());
 	blobmsg_add_u32(&b, "nflog_group", cfg.nflog_group);
+	blobmsg_add_u32(&b, "sni_group", cfg.sni_group);
+	blobmsg_add_u8(&b, "sni_enabled", cfg.sni);
+	blobmsg_add_u8(&b, "ptr_enabled", cfg.ptr);
 	blobmsg_add_u32(&b, "max_devices", cfg.max_devices);
 	blobmsg_add_u32(&b, "max_dest_per_device", cfg.max_dest);
 	blobmsg_add_u32(&b, "history_days", cfg.history_days);
@@ -308,6 +328,19 @@ add_dest(struct blob_buf *buf, const struct dest *e)
 	blobmsg_add_u64(buf, "bytes_in", e->bytes_in);
 	blobmsg_add_u64(buf, "first_seen", e->first);
 	blobmsg_add_u64(buf, "last_seen", e->last);
+
+	/* a row that is still a bare address may have a reverse DNS name: a hint
+	 * only, never the label */
+	{
+		struct in_addr pa;
+
+		if (inet_pton(AF_INET, e->label, &pa) == 1) {
+			const char *p = ptr_lookup(ntohl(pa.s_addr), cs_mono());
+
+			if (p)
+				blobmsg_add_string(buf, "ptr", p);
+		}
+	}
 
 	a = blobmsg_open_array(buf, "ips");
 	for (i = 0; i < e->nips; i++) {
