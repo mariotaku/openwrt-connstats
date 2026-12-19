@@ -24,7 +24,8 @@ static int failures, checks;
 
 void cs_log_info(const char *fmt, ...) { (void)fmt; }
 struct cs_config cfg = { .max_devices = 256, .max_dest = 512 };
-bool cs_selected(uint64_t id) { (void)id; return true; }
+static uint64_t unselected;
+bool cs_selected(uint64_t id) { return id != unselected; }
 
 #define DEV	0x020000000001ULL	/* one device: 192.0.2.10 and 2001:db8:0:1::10 */
 #define OTHER	0x020000000002ULL
@@ -377,8 +378,35 @@ test_sni(void)
 	sni_clear();
 }
 
+static void
+test_untracked(void)
+{
+	struct cs_addr a = A("198.51.100.77");
+	time_t now = 1000;
+
+	/* an unselected device keeps no per-client names, the global pool still learns */
+	dnsmap_clear();
+	unselected = OTHER;
+	dnsmap_add(OTHER, &a, "other.example.com", now);
+	dnsmap_add_sni(OTHER, &a, "sni.example.com", now);
+	CHECK(dnsmap_count_client() == 0 && dnsmap_count_sni() == 0);
+	CHECK(dnsmap_count_global() == 1 && dnsmap_count_sni_global() == 1);
+	CHECK(!strcmp(dnsmap_lookup(DEV, &a, now), "other.example.com"));
+	CHECK(!strcmp(dnsmap_lookup_sni(DEV, &a, now), "sni.example.com"));
+
+	/* a selected one still gets its own entry, which wins over the global one */
+	dnsmap_add(DEV, &a, "dev.example.com", now);
+	CHECK(dnsmap_count_client() == 1);
+	CHECK(!strcmp(dnsmap_lookup(DEV, &a, now), "dev.example.com"));
+	CHECK(!strcmp(dnsmap_lookup(OTHER, &a, now), "dev.example.com"));	/* global, newest */
+
+	unselected = 0;
+	dnsmap_clear();
+}
+
 int main(void)
 {
+	test_untracked();
 	test_dns();
 	test_sni();
 

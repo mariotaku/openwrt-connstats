@@ -25,9 +25,9 @@
 #define PTR_PER_DAY	500
 #define PTR_MIN_GAP	1		/* seconds between two queries */
 #define PTR_TIMEOUT	3		/* seconds before a query is given up */
-#define PTR_TTL_MIN	300
+#define PTR_TTL_MIN	43200		/* a PTR name is only a hint: no re-asking for short TTLs */
 #define PTR_TTL_MAX	86400
-#define PTR_NEG_TTL	3600		/* no name / NXDOMAIN */
+#define PTR_NEG_TTL	21600		/* no name / NXDOMAIN */
 #define PTR_FAIL_TTL	600		/* timeout, SERVFAIL, garbage */
 #define PTR_MAX_INFLIGHT 4
 #define PTR_QUERY_MAX	96		/* room for an ip6.arpa name (90 bytes) */

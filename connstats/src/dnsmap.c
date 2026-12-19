@@ -11,6 +11,7 @@
 
 #include <libubox/list.h>
 
+#include "connstats.h"
 #include "dnsmap.h"
 
 #define NBUCKETS 1024
@@ -158,7 +159,9 @@ add_kind(int k, uint64_t client, const struct cs_addr *addr, const char *name, t
 {
 	init();
 
-	if (client)
+	/* only the devices that get destination rows need their own names;
+	 * the global pool still learns from everybody */
+	if (client && cs_selected(client))
 		put(&per_client_k[k], client, addr->b, name, now);
 
 	put(&global_k[k], 0, addr->b, name, now);
@@ -448,6 +451,10 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 		/* a corrupt file must not make an entry outlive the maximum age */
 		if (expiry - wall > DNSMAP_MAX_AGE)
 			expiry = wall + DNSMAP_MAX_AGE;
+
+		/* the selection is loaded before the map is restored */
+		if (!global_pool && !cs_selected(client))
+			continue;
 
 		p = global_pool ? &global_k[k] : &per_client_k[k];
 		put(p, client, addr, name, mono - (DNSMAP_MAX_AGE - (time_t)(expiry - wall)));
