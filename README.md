@@ -46,7 +46,7 @@ Ready-made packages are for OpenWrt 25.12 on routers with an `aarch64_cortex-a53
    apk add --allow-untrusted /tmp/connstats_aarch64_cortex-a53.apk /tmp/luci-app-connstats.apk
    ```
 
-`--allow-untrusted` is needed because the packages aren't signed with a key your router knows. To update later, repeat the same steps. Your settings are kept.
+`--allow-untrusted` is needed because the packages aren't signed with a key your router knows. To update later, repeat the same steps and then run `/etc/init.d/connstats restart`. Your settings are kept.
 
 After installing, open your router's web page and go to **Status → Connection Stats**. To choose which devices to track, go to **Services → Connection Stats**.
 
