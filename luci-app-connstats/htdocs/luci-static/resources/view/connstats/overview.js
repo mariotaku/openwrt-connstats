@@ -174,6 +174,11 @@ return view.extend({
 			if (p && p.name && !d.last_name)
 				d.last_name = p.name;
 
+			/* a device listed in the config has no address of its own here:
+			 * its lease has the current one, else show the last one seen */
+			if (p && p.ip && !d.ip && !ctx.byMac[String(d.mac).toLowerCase()])
+				d.ip = cs.clean(p.ip);
+
 			var id = cs.identity(d, ctx),
 			    ts = p ? p.last_seen : (d.last_present || 0),
 			    age = p ? p.age : (ts ? Math.max(0, Math.floor(Date.now() / 1000) - ts) : 0);

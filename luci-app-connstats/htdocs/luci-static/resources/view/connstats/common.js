@@ -91,13 +91,14 @@ return baseclass.extend({
 	/* What to show for a device: { title, ip, mac, noMac, bucket, bucketMac, router, name, remembered, via, viaTitle }.
 	 * d.last_name is the name the daemon last saw the device with; it is only the title when
 	 * no current name exists (remembered is then true).
-	 * Hostname and IP fall back to the DHCP lease (by MAC, then by IP) and the
-	 * LuCI host hints; none of the fields is ever "null" or "?" */
+	 * Hostname and IP fall back to the DHCP lease (by MAC; by IP only without a
+	 * MAC, as an old address may be another device's by now) and the LuCI host
+	 * hints; none of the fields is ever "null" or "?" */
 	identity: function(d, ctx) {
 		var self = this, noMac = !!d.no_mac, id = self.clean(d.mac).toLowerCase(),
 		    mac = noMac ? '' : id,
 		    ip = self.clean(d.ip) || (noMac ? id : ''),
-		    lease = (mac && ctx.byMac[mac]) || (ip && ctx.byIp[ip]) || null,
+		    lease = (mac ? ctx.byMac[mac] : ctx.byIp[ip]) || null,
 		    name = self.clean(d.hostname) || (lease ? self.clean(lease.hostname) : '') ||
 		           ((mac && ctx.hints) ? self.clean(ctx.hints.getHostnameByMACAddr(mac)) : ''),
 		    rv = { mac: mac, noMac: noMac || !mac, name: name };
