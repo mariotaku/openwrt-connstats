@@ -1,15 +1,6 @@
 # connstats: design notes
 
-This is the record of what was decided in connstats and why, for anyone reading or changing the code. What the packages do and how to install them is in the [README](../README.md).
-
-## Layout
-
-```
-connstats/                  daemon package (Makefile, src/, files/)
-luci-app-connstats/         LuCI app (JS views, menu, rpcd ACL)
-```
-
-Host-side unit tests (DNS reply parser, device tables, persistence, relabelling, device identity, the set of remembered conntrack flows, flow handling for IPv4 and IPv6, resolver labels, label priority, the TLS ClientHello parser and its reassembly, the IP packet front end for both families, DNS and SNI learning, reverse DNS, and the name map files), built with AddressSanitizer and UBSan: `make -C connstats/src test`.
+This is the record of what was decided in connstats and why, for anyone reading or changing the code. What connstats does is in the [README](../README.md), its options are in [CONFIGURATION.md](CONFIGURATION.md), and building, testing and the source layout are in [BUILDING.md](BUILDING.md).
 
 ## Decisions
 

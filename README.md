@@ -1,104 +1,58 @@
 # connstats
 
-See where each device on your LAN connects to. Made for the IoT gadgets you don't quite trust: watch first, then decide what to cut off.
+**See what the gadgets in your home are talking to.**
 
-This is an OpenWrt package feed with two packages:
+Your TV, robot vacuum and baby camera all connect to the internet on their own. connstats runs on your OpenWrt router and shows you where each one connects, how often, and how much it sends.
 
-- **`connstats`**: a small C daemon. For each LAN device it records the destination name, protocol and port, connection count, bytes out and in, and when it was first and last seen. Results are on the `connstats` ubus object.
-- **`luci-app-connstats`**: the web interface, under *Status → Connection Stats* and *Services → Connection Stats* (settings).
+![List of devices with how much each one has sent and received](docs/images/devices.png)
 
-connstats only observes. It does not block anything.
+Pick a device to see every place it connects to:
 
-## Features
+![Places one camera connects to, with names, connection counts and traffic](docs/images/device.png)
 
-- Traffic per device and destination, for IPv4 and IPv6.
-- Destination names from the device's own DNS lookups, then the TLS server name (SNI), then a list of public DNS resolvers. Reverse DNS is shown only as an unverified hint.
-- Marks devices that bypass the router's DNS.
-- Device names from an alias you set, a static DHCP host or the DHCP lease.
-- Tells apart devices behind a Wi-Fi extender that rewrites MAC addresses.
-- Track every device except some, or only the ones you list.
-- Last-seen time for every device, tracked or not.
-- Daily history, 30 days by default.
-- Small: about 3 MB of RAM and 0.2% CPU with 11 tracked devices on a dual-core Cortex-A53.
+## What it does
 
-## Requirements
+- **Shows names, not just numbers.** You see `updates.example.com` instead of an IP address whenever the name can be found out.
+- **Watches only what you want.** Track everything at home, or only the gadgets you pick.
+- **Lets you name your devices.** "Living room TV" is easier to spot than a MAC address.
+- **Points out devices that avoid your router's DNS**, and so get around DNS-based ad blockers and filters.
+- **Remembers when each device was last online.**
+- **Keeps a daily history** for 30 days. It is lost when the router restarts, unless you choose a permanent place for it.
 
-- OpenWrt with fw4 (nftables) and dnsmasq. Developed and tested on 25.12 only.
-- Not together with `nlbwmon`: both reset the kernel's traffic counters when they read them, so each would miss traffic.
-- Flow offloading turned off. Offloaded traffic is mostly not counted.
+connstats only watches. It doesn't block anything, and it can't see what is inside encrypted connections.
 
-## Build
+## What you need
 
-There are no prebuilt packages yet. In an [OpenWrt SDK](https://openwrt.org/docs/guide-developer/toolchain/using_the_sdk) that matches your router, add this repository to `feeds.conf`:
+- A router running OpenWrt with its standard firewall and DNS server. It has only been tested on OpenWrt 25.12.
+- About 3 MB of free memory.
+- **Flow offloading turned off** (*Network → Firewall*). With it on, most traffic goes uncounted.
+- `nlbwmon` not installed. The two can't run together.
 
-```
-src-link connstats /path/to/this/repo
-```
+## Install
 
-Then:
+There are no ready-made packages yet, so you have to [build them yourself](docs/BUILDING.md).
 
-```sh
-./scripts/feeds update -a
-./scripts/feeds install -a -p connstats
-make defconfig
-make package/connstats/compile
-make package/luci-app-connstats/compile
-```
-
-Copy the two packages from `bin/packages/<arch>/connstats/` to the router and install them there:
-
-```sh
-apk add --allow-untrusted ./connstats-*.apk ./luci-app-connstats-*.apk
-```
-
-The unit tests run on the build machine and need only GCC and zlib:
-
-```sh
-make -C connstats/src test
-```
-
-## Configure
-
-Use the LuCI settings page, or edit `/etc/config/connstats`. The shipped file explains every option.
-
-```
-config connstats 'main'
-	option mode 'include'          # only the listed devices; 'exclude' is the default
-	list mac '02:00:00:00:00:01'
-
-config alias
-	option mac '02:00:00:00:00:01'
-	option name 'Living room AC'
-```
-
-## Command line
-
-```sh
-ubus call connstats status
-ubus call connstats devices '{"days":7}'
-ubus call connstats top '{"mac":"02:00:00:00:00:01","days":7}'
-ubus call connstats ports '{"mac":"02:00:00:00:00:01"}'
-ubus call connstats seen
-```
-
-`ubus call connstats reset` clears today's statistics, for one device if you pass its `mac`.
+After installing, open your router's web page and go to **Status → Connection Stats**. To choose which devices to track, go to **Services → Connection Stats**.
 
 ## Privacy
 
-connstats records what people and devices on your network connect to. Only run it on a network you are responsible for, and tell the people who use it.
+connstats shows what the people and devices on your network connect to. Use it only on a network you are responsible for, and tell the people who share it.
 
-- Everything stays on the router, in RAM under `/tmp/connstats`, unless you set `persist_path` or `history_dir` to somewhere else.
-- For a device you don't track, it keeps the last-seen time, address and name, but no traffic.
-- DNS answers and TLS server names are read from every device, because one device's lookup can name another's connection. These are kept for up to 24 hours after last use, without noting which untracked device they came from.
-- Reverse DNS lookups go through the router's normal resolver. Turn them off with `option ptr '0'`, and TLS name capture with `option sni '0'`.
+- Your data stays on the router. There is no account and no cloud service.
+- To find names for unknown addresses, the router looks them up through its usual DNS server. You can [turn this off](docs/CONFIGURATION.md#finding-names).
+- For devices you don't track, connstats keeps only their name, address and when they were last online. It also learns website names from their lookups, without noting which device asked.
 
-## Limitations
+## Good to know
 
-- Devices that use encrypted DNS and QUIC or Encrypted Client Hello often show up as bare IP addresses.
-- IPv6 traffic behind a MAC-rewriting extender can't always be matched to a device. The rest is shown as one row per extender.
+- Some places still show up as plain IP addresses. Phones do this the most, because they often hide their lookups.
+- Some Wi-Fi extenders hide the devices behind them. connstats can usually still tell them apart, but not always for IPv6.
 
-How it works, and why, is in [docs/DESIGN.md](docs/DESIGN.md).
+## More
+
+- [Settings and command line](docs/CONFIGURATION.md)
+- [Building and development](docs/BUILDING.md)
+- [How it works, and why](docs/DESIGN.md)
 
 ## License
 
-[ISC](LICENSE). The conntrack code is derived from [nlbwmon](https://github.com/jow-/nlbwmon) (ISC), and the TLS parser from [sniproxy](https://github.com/dlundquist/sniproxy) (BSD-2-Clause).
+[ISC](LICENSE). Parts come from [nlbwmon](https://github.com/jow-/nlbwmon) (ISC) and [sniproxy](https://github.com/dlundquist/sniproxy) (BSD-2-Clause).
