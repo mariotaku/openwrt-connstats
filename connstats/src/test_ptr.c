@@ -126,6 +126,7 @@ next_q(time_t now, uint8_t *q)
 }
 
 static const char *X = "192.0.2.10";
+#define DEV 0x020000000001ULL
 
 static void
 test_query(void)
@@ -215,14 +216,14 @@ test_cache(void)
 	CHECK(ptr_lookup(ip(X), t) == NULL);
 	CHECK(!ptr_busy());
 
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	CHECK(ptr_busy());
-	ptr_want(ip(X), t);			/* once */
+	ptr_want(ip(X), DEV, t);			/* once */
 
 	n = next_q(t, q);
 	CHECK(n > 0 && next_q(t, q) == 0);	/* nothing else wanted */
 	CHECK(ptr_lookup(ip(X), t) == NULL);	/* not answered yet */
-	ptr_want(ip(X), t);			/* in flight: not asked again */
+	ptr_want(ip(X), DEV, t);			/* in flight: not asked again */
 	CHECK(next_q(t + 5, q) == 0);
 
 	rr = (struct rr){ "10.2.0.192.in-addr.arpa", 12, 10, "Host.Example.com" };
@@ -238,11 +239,11 @@ test_cache(void)
 	/* a TTL of 10 s is raised to the minimum */
 	CHECK(ptr_lookup(ip(X), t + PTR_TTL_MIN - 1) != NULL);
 	CHECK(ptr_lookup(ip(X), t + PTR_TTL_MIN) == NULL);
-	ptr_want(ip(X), t + 100);		/* not stale: no new query */
+	ptr_want(ip(X), DEV, t + 100);		/* not stale: no new query */
 	CHECK(!ptr_busy());
 
 	/* stale: asked again, the old name keeps showing meanwhile */
-	ptr_want(ip(X), t + PTR_TTL_MIN + 1);
+	ptr_want(ip(X), DEV, t + PTR_TTL_MIN + 1);
 	CHECK(ptr_busy());
 	CHECK(ptr_lookup(ip(X), t + PTR_TTL_MIN + 1) != NULL);
 	answer(ip(X), "new.example.com", 86400 * 30, 0, t + PTR_TTL_MIN + 1);
@@ -264,42 +265,42 @@ test_negative(void)
 	uint8_t q[PTR_QUERY_MAX];
 
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	answer(ip(X), NULL, 0, 3, t);			/* NXDOMAIN */
 	CHECK(ptr_lookup(ip(X), t) == NULL && !ptr_busy());
-	ptr_want(ip(X), t + 100);			/* cached as negative */
+	ptr_want(ip(X), DEV, t + 100);			/* cached as negative */
 	CHECK(!ptr_busy());
-	ptr_want(ip(X), t + PTR_NEG_TTL + 1);
+	ptr_want(ip(X), DEV, t + PTR_NEG_TTL + 1);
 	CHECK(ptr_busy());
 	CHECK(next_q(t + PTR_NEG_TTL + 1, q) > 0);
 
 	/* SERVFAIL: failed, retried later than a negative answer */
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	answer(ip(X), NULL, 0, 2, t);
-	ptr_want(ip(X), t + PTR_FAIL_TTL - 1);
+	ptr_want(ip(X), DEV, t + PTR_FAIL_TTL - 1);
 	CHECK(!ptr_busy());
-	ptr_want(ip(X), t + PTR_FAIL_TTL + 1);
+	ptr_want(ip(X), DEV, t + PTR_FAIL_TTL + 1);
 	CHECK(ptr_busy());
 
 	/* a timeout is cached as failed too */
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	CHECK(next_q(t, q) > 0 && ptr_busy());
 	ptr_expire(t + PTR_TIMEOUT - 1);
 	CHECK(ptr_busy());
 	ptr_expire(t + PTR_TIMEOUT);
 	CHECK(!ptr_busy() && ptr_stat_timeouts == 1);
-	ptr_want(ip(X), t + PTR_TIMEOUT + 1);
+	ptr_want(ip(X), DEV, t + PTR_TIMEOUT + 1);
 	CHECK(!ptr_busy());
 
 	/* an unusable name is a negative answer, never shown */
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	answer(ip(X), "bad name!.example.com", 600, 0, t);
 	CHECK(ptr_lookup(ip(X), t) == NULL);
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	answer(ip(X), "<script>.example.com", 600, 0, t);
 	CHECK(ptr_lookup(ip(X), t) == NULL);
 
@@ -313,7 +314,7 @@ test_negative(void)
 		big[121] = '.';
 		memcpy(big + 122, "com", 4);
 		ptr_clear();
-		ptr_want(ip(X), t);
+		ptr_want(ip(X), DEV, t);
 		answer(ip(X), big, 600, 0, t);
 		CHECK(ptr_lookup(ip(X), t) && strlen(ptr_lookup(ip(X), t)) == PTR_NAME_MAX);
 	}
@@ -330,7 +331,7 @@ test_limits(void)
 	/* one query per second */
 	ptr_clear();
 	for (i = 0; i < 10; i++)
-		ptr_want(ipn(ipu("192.0.2.0") + i), t);
+		ptr_want(ipn(ipu("192.0.2.0") + i), DEV, t);
 	CHECK(next_q(t, q) > 0);
 	CHECK(next_q(t, q) == 0);
 	CHECK(next_q(t + PTR_MIN_GAP, q) > 0);
@@ -350,7 +351,7 @@ test_limits(void)
 	for (i = 0; i < 2000; i++) {
 		time_t now = t + i * 2;
 
-		ptr_want(ipn(0xc6336400u + i), now);		/* 198.51.100.x and up */
+		ptr_want(ipn(0xc6336400u + i), DEV + (i & 1), now);		/* 198.51.100.x and up */
 		ptr_expire(now);
 		if (next_q(now, q))
 			sent++;
@@ -360,14 +361,14 @@ test_limits(void)
 
 	/* a day later it starts again */
 	CHECK(ptr_budget_left(t + 86400 + 1) == PTR_PER_DAY);
-	ptr_want(ip("203.0.113.1"), t + 86400 + 1);
+	ptr_want(ip("203.0.113.1"), DEV, t + 86400 + 1);
 	ptr_expire(t + 86400 + 1);
 	CHECK(next_q(t + 86400 + 1, q) > 0);
 
 	/* the cache is bounded: more wanted addresses than slots */
 	ptr_clear();
 	for (i = 0; i < PTR_CACHE_MAX + 100; i++)
-		ptr_want(ipn(0xc6336400u + i), t);
+		ptr_want(ipn(0xc6336400u + i), DEV + (i & 1), t);
 	{
 		size_t n = 0;
 
@@ -396,14 +397,14 @@ test_eviction(void)
 	 * not yet answered are never evicted */
 	ptr_clear();
 	for (i = 0; i < PTR_PER_DAY; i++) {
-		ptr_want(ipn(0xc6336400u + i), t + i * 2);
+		ptr_want(ipn(0xc6336400u + i), DEV, t + i * 2);
 		answer(ipn(0xc6336400u + i), "n.example.com", 3600 + i, 0, t + i * 2);
 	}
 	for (; i < PTR_CACHE_MAX; i++)
-		ptr_want(ipn(0xc6336400u + i), t + 1000);
+		ptr_want(ipn(0xc6336400u + i), DEV + 1, t + 1000);
 	CHECK(ptr_count() == PTR_PER_DAY);
 
-	ptr_want(ip("203.0.113.77"), t + 1001);		/* evicts the first answer */
+	ptr_want(ip("203.0.113.77"), DEV + 2, t + 1001);		/* evicts the first answer */
 	CHECK(ptr_count() == PTR_PER_DAY - 1);
 	CHECK(ptr_lookup(ipn(0xc6336400u), t + 1001) == NULL);
 	CHECK(ptr_lookup(ipn(0xc6336400u + 1), t + 1001) != NULL);
@@ -412,8 +413,8 @@ test_eviction(void)
 	/* everything busy: a new request is dropped, nothing breaks */
 	ptr_clear();
 	for (i = 0; i < PTR_CACHE_MAX + 5; i++)
-		ptr_want(ipn(0xc6336400u + i), t);
-	ptr_want(ip("203.0.113.78"), t);
+		ptr_want(ipn(0xc6336400u + i), DEV + (i & 1), t);
+	ptr_want(ip("203.0.113.78"), DEV + 2, t);
 	CHECK(ptr_count() == 0);
 	ptr_clear();
 }
@@ -427,7 +428,7 @@ test_garbage(void)
 	size_t n, i, j;
 
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	n = next_q(t, q);
 
 	for (i = 0; i < 20000; i++) {
@@ -463,7 +464,7 @@ test_garbage(void)
 
 	/* an answer for another address than the question: not ours */
 	ptr_clear();
-	ptr_want(ip(X), t);
+	ptr_want(ip(X), DEV, t);
 	n = next_q(t, q);
 	{
 		uint8_t q2[PTR_QUERY_MAX];
@@ -517,8 +518,8 @@ test_v6(void)
 
 	/* through the cache */
 	ptr_clear();
-	ptr_want(ip6("2001:db8::1"), t);
-	ptr_want(ip6("2001:db8::1"), t);			/* once */
+	ptr_want(ip6("2001:db8::1"), DEV, t);
+	ptr_want(ip6("2001:db8::1"), DEV, t);			/* once */
 	CHECK(ptr_busy() && ptr_lookup(ip6("2001:db8::1"), t) == NULL);
 	n = next_q(t, q);
 	CHECK(n > 0 && next_q(t, q2) == 0);
@@ -531,7 +532,7 @@ test_v6(void)
 	CHECK(ptr_count() == 1 && !ptr_busy());
 
 	/* a v4 and a v6 address are different cache keys */
-	ptr_want(ip("192.0.2.10"), t + 2);
+	ptr_want(ip("192.0.2.10"), DEV, t + 2);
 	n = next_q(t + 2, q);
 	CHECK(n > 0);
 	rr = (struct rr){ "10.2.0.192.in-addr.arpa", 12, 600, "v4.example.com" };
@@ -541,12 +542,12 @@ test_v6(void)
 	CHECK(!strcmp(ptr_lookup(ip6("2001:db8::1"), t + 2), "host6.example.com"));
 
 	/* NXDOMAIN is cached as negative, another nibble is another address */
-	ptr_want(ip6("2001:db8::10"), t + 4);
+	ptr_want(ip6("2001:db8::10"), DEV, t + 4);
 	answer(ip6("2001:db8::10"), NULL, 0, 3, t + 4);
 	CHECK(ptr_lookup(ip6("2001:db8::10"), t + 4) == NULL && !ptr_busy());
 
 	/* an answer for the address next to the one asked about is not ours */
-	ptr_want(ip6("2001:db8::20"), t + 6);
+	ptr_want(ip6("2001:db8::20"), DEV, t + 6);
 	n = next_q(t + 6, q);
 	{
 		size_t n2 = ptr_build_query(ip6("2001:db8::21"), (q[0] << 8) | q[1], q2, sizeof(q2));
@@ -592,9 +593,113 @@ test_v6(void)
 	/* the budget and the cache are shared by both families */
 	ptr_clear();
 	CHECK(ptr_budget_left(t) == PTR_PER_DAY);
-	ptr_want(ip6("2001:db8::30"), t);
+	ptr_want(ip6("2001:db8::30"), DEV, t);
 	CHECK(next_q(t, q) > 0 && ptr_budget_left(t) == PTR_PER_DAY - 1);
 	ptr_clear();
+}
+
+/* how many of `n` new addresses from `base` up the device gets accepted */
+static int
+accepted(uint64_t dev, uint32_t base, int n, time_t now)
+{
+	unsigned long denied = ptr_stat_share_denied;
+	int i;
+
+	for (i = 0; i < n; i++)
+		ptr_want(ipn(base + i), dev, now);
+
+	return n - (int)(ptr_stat_share_denied - denied);
+}
+
+static void
+test_share(void)
+{
+	uint8_t q[PTR_QUERY_MAX];
+	const uint32_t N = 0xc6336400u;
+	time_t t = 200000;
+	int i, sent;
+
+	/* one device stops at its share, another can still ask */
+	ptr_clear();
+	ptr_set_devices(10);
+	CHECK(accepted(1, N, 120, t) == PTR_PER_DAY / 10);
+	CHECK(accepted(2, N + 1000, 1, t) == 1);
+	for (sent = 0, i = 0; i < 100; i++) {
+		ptr_expire(t + i * 2);
+		if (next_q(t + i * 2, q))
+			sent++;
+	}
+	CHECK(sent == PTR_PER_DAY / 10 + 1);
+
+	/* cached and pending addresses cost nothing, refused or not */
+	ptr_clear();
+	CHECK(accepted(1, N, 49, t) == 49);
+	answer(ipn(N), "a.example.com", 3600, 0, t);
+	for (i = 0; i < 100; i++) {
+		ptr_want(ipn(N), 1, t);		/* cached */
+		ptr_want(ipn(N + 1), 1, t);	/* pending */
+	}
+	CHECK(accepted(1, N + 100, 2, t) == 1);
+	CHECK(accepted(1, N, 49, t) == 49);
+
+	/* a day later the counts start again */
+	CHECK(accepted(1, N + 200, 1, t + 86399) == 0);
+	CHECK(accepted(1, N + 300, 60, t + 86400) == 50);
+
+	/* never less than the minimum */
+	ptr_clear();
+	ptr_set_devices(1000);
+	CHECK(accepted(1, N, 40, t) == PTR_SHARE_MIN);
+	/* a clear forgets the counts, as it does the daily budget */
+	ptr_clear();
+	CHECK(accepted(1, N, 40, t) == PTR_SHARE_MIN);
+
+	/* a refusal takes no slot: a flood leaves room for the others */
+	ptr_clear();
+	ptr_set_devices(2);
+	CHECK(accepted(1, N, 600, t) == 250);
+	CHECK(accepted(2, N + 1000, 250, t) == 250);
+	for (sent = 0, i = 0; i < 500; i++) {
+		ptr_expire(t + i * 2);
+		if (next_q(t + i * 2, q))
+			sent++;
+	}
+	CHECK(sent == PTR_PER_DAY);
+
+	/* nor evicts an answer */
+	ptr_clear();
+	ptr_set_devices(1000);
+	for (i = 0; i < PTR_CACHE_MAX; i++) {
+		ptr_want(ipn(N + i), 100 + i / 10, t);
+		if (i < 40)
+			answer(ipn(N + i), "n.example.com", 3600, 0, t + i);
+	}
+	CHECK(accepted(100 + 1, N + 2000, 10, t + 40) == 10);	/* takes answered slots */
+	CHECK(accepted(100 + 1, N + 3000, 1, t + 40) == 0);
+	CHECK(ptr_count() == 30);
+
+	/* no free slot: not charged */
+	ptr_clear();
+	ptr_set_devices(25);		/* share 20 */
+	for (i = 0; i < PTR_CACHE_MAX; i++)
+		ptr_want(ipn(N + i), 100 + i / 20, t);
+	CHECK(accepted(1, N + 2000, 30, t) == 30);		/* neither refused */
+	for (i = 0; i < 40; i++)
+		answer(ipn(N + i), "n.example.com", 3600, 0, t + i);
+	CHECK(accepted(1, N + 3000, 21, t + 40) == 20);		/* nor counted */
+
+	/* more devices than counters: the rest share one */
+	ptr_clear();
+	ptr_set_devices(1000);
+	for (i = 0; i < PTR_SHARE_SLOTS; i++)
+		ptr_want(ipn(N + i), 100 + i, t);
+	for (sent = 0, i = 0; i < 30; i++)
+		sent += accepted(1000 + i, N + 1000 + i, 1, t);
+	CHECK(sent == PTR_SHARE_MIN);
+	CHECK(accepted(100, N + 2000, 1, t) == 1);
+
+	ptr_clear();
+	ptr_set_devices(0);
 }
 
 int main(void)
@@ -607,6 +712,7 @@ int main(void)
 	test_eviction();
 	test_garbage();
 	test_v6();
+	test_share();
 
 	printf("test_ptr: %d checks, %d failures\n", checks, failures);
 	return failures != 0;

@@ -111,8 +111,9 @@ typedef const char *(*relabel_lookup_fn)(uint64_t client, const struct cs_addr *
 int store_relabel_sweep(struct table *t, relabel_lookup_fn lookup, void *ctx);
 
 /* called by the sweep for every address, IPv4 or IPv6, that still has no name
- * in today's table (the reverse DNS lookup hooks in here) */
-extern void (*store_bare_hook)(const struct cs_addr *rip);
+ * in today's table, with the id of the device whose row it is (the reverse DNS
+ * lookup hooks in here) */
+extern void (*store_bare_hook)(const struct cs_addr *rip, uint64_t devid);
 
 extern unsigned long store_stat_relabelled, store_stat_merged, store_stat_folded;
 size_t store_bare_index_count(void);

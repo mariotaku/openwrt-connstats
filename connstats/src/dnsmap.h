@@ -10,7 +10,7 @@
 
 #define DNSMAP_MAX_ENTRIES	4096
 #define DNSMAP_MAX_AGE		(24 * 3600)
-#define DNSMAP_SAVE_MAX		2048	/* entries saved per table */
+#define DNSMAP_SAVE_MAX		2048	/* entries saved per global table */
 #define LABEL_MAX		64
 
 /* A client is a device identity (see ident.h: a MAC as a 48 bit number, or an
@@ -30,14 +30,17 @@ const char *dnsmap_lookup_sni(uint64_t client, const struct cs_addr *addr, time_
 size_t dnsmap_count_sni(void);
 size_t dnsmap_count_sni_global(void);
 
-/* label the client asked for, else the global one, else NULL */
+/* label the client asked for, else the global one, else NULL. A hit (either
+ * lookup) counts as use: the entry's age starts again. Only call it for real
+ * traffic. A full per-client table evicts from the client holding the most. */
 const char *dnsmap_lookup(uint64_t client, const struct cs_addr *addr, time_t now);
 
 /* Save / load every map (DNS and SNI) with absolute wall-clock expiry times.
  * `mono` is the monotonic clock the entries are stamped with, `wall` the unix
- * time. save returns the number of entries written (at most DNSMAP_SAVE_MAX
- * per table, the most recent ones) or -errno; load returns the number loaded,
- * expired and malformed lines dropped, or -errno (-ENOENT: no file). */
+ * time. save returns the number of entries written (every per-client entry,
+ * at most DNSMAP_SAVE_MAX per global table, the most recent ones) or -errno;
+ * load returns the number loaded, expired and malformed lines dropped, or
+ * -errno (-ENOENT: no file). */
 int dnsmap_save(const char *path, time_t mono, time_t wall);
 int dnsmap_load(const char *path, time_t mono, time_t wall);
 

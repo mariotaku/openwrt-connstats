@@ -11,7 +11,8 @@
 int ptr_io_open(void);
 void ptr_io_close(void);
 
-/* ask for the reverse name of ip (either family); no-op while closed */
-void ptr_io_want(const struct cs_addr *ip);
+/* ask for the reverse name of ip (either family) for the device dev (see
+ * ptr_want); no-op while closed */
+void ptr_io_want(const struct cs_addr *ip, uint64_t dev);
 
 #endif

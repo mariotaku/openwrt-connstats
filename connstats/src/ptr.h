@@ -23,6 +23,8 @@
 #define PTR_CACHE_MAX	512
 #define PTR_NAME_MAX	120		/* longer names are cut */
 #define PTR_PER_DAY	500
+#define PTR_SHARE_MIN	20		/* a device's share of PTR_PER_DAY is never less */
+#define PTR_SHARE_SLOTS	256		/* devices counted apart; the rest share one */
 #define PTR_MIN_GAP	1		/* seconds between two queries */
 #define PTR_TIMEOUT	3		/* seconds before a query is given up */
 #define PTR_TTL_MIN	43200		/* a PTR name is only a hint: no re-asking for short TTLs */
@@ -34,10 +36,15 @@
 
 /* `now` is monotonic seconds throughout */
 
-/* Ask for the name of ip (either family) unless it is cached (positive or
- * negative, not yet expired) or already asked for. Costs nothing but a table
- * slot. */
-void ptr_want(const struct cs_addr *ip, time_t now);
+/* Ask for the name of ip (either family) for the device `dev` unless it is
+ * cached (positive or negative, not yet expired) or already asked for; those
+ * cost nothing. A new request is charged to the device, and refused without
+ * taking a slot once it has had its share of the 24 h window:
+ * max(PTR_SHARE_MIN, PTR_PER_DAY / devices). */
+void ptr_want(const struct cs_addr *ip, uint64_t dev, time_t now);
+
+/* how many devices share the daily budget (0: no sharing) */
+void ptr_set_devices(unsigned n);
 
 /* The cached name of ip, or NULL (unknown, negative, expired). The pointer
  * is valid until the next call into this module. */
@@ -61,7 +68,8 @@ void ptr_clear(void);
 size_t ptr_mem(void);
 size_t ptr_count(void);			/* cache entries holding a name */
 extern unsigned long ptr_stat_sent, ptr_stat_answers, ptr_stat_names, ptr_stat_negative,
-                     ptr_stat_timeouts, ptr_stat_budget_denied;
+                     ptr_stat_timeouts, ptr_stat_budget_denied,
+                     ptr_stat_share_denied;
 /* queries still allowed in the current 24 h window */
 unsigned ptr_budget_left(time_t now);
 

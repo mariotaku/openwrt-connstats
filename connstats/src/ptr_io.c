@@ -90,12 +90,12 @@ ptr_io_close(void)
 }
 
 void
-ptr_io_want(const struct cs_addr *ip)
+ptr_io_want(const struct cs_addr *ip, uint64_t dev)
 {
 	if (ufd.fd < 0)
 		return;
 
-	ptr_want(ip, cs_mono());
+	ptr_want(ip, dev, cs_mono());
 
 	if (!tmr.pending)
 		uloop_timeout_set(&tmr, 1000);

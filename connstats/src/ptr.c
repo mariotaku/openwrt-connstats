@@ -27,11 +27,43 @@ static struct inflight infl[PTR_MAX_INFLIGHT];
 static size_t mem, names, nwant;
 static time_t last_sent = -1000, day_start;
 static unsigned day_count;
+static struct {
+	uint64_t dev;
+	unsigned n;
+} shares[PTR_SHARE_SLOTS];	/* requests per device in this window */
+static unsigned nshares, share_other, ndevices;
 static uint32_t rng = 0x9e3779b9u;
 static bool rng_seeded;
 
 unsigned long ptr_stat_sent, ptr_stat_answers, ptr_stat_names, ptr_stat_negative,
-              ptr_stat_timeouts, ptr_stat_budget_denied;
+              ptr_stat_timeouts, ptr_stat_budget_denied, ptr_stat_share_denied;
+
+static void
+day_roll(time_t now)
+{
+	if (now - day_start >= 86400) {
+		day_start = now;
+		day_count = 0;
+		nshares = share_other = 0;
+	}
+}
+
+static unsigned *
+share_used(uint64_t dev)
+{
+	unsigned i;
+
+	for (i = 0; i < nshares; i++)
+		if (shares[i].dev == dev)
+			return &shares[i].n;
+
+	if (nshares == PTR_SHARE_SLOTS)
+		return &share_other;
+
+	shares[nshares].dev = dev;
+	shares[nshares].n = 0;
+	return &shares[nshares++].n;
+}
 
 static struct ent *
 find(const struct cs_addr *ip)
@@ -93,27 +125,46 @@ slot_for_new(time_t now)
 }
 
 void
-ptr_want(const struct cs_addr *ip, time_t now)
+ptr_set_devices(unsigned n)
+{
+	ndevices = n;
+}
+
+void
+ptr_want(const struct cs_addr *ip, uint64_t dev, time_t now)
 {
 	struct ent *e = find(ip);
+	unsigned share = ndevices ? PTR_PER_DAY / ndevices : PTR_PER_DAY;
+	unsigned *used;
 
-	if (e) {
-		if (e->state != E_DONE || e->expires > now)
-			return;
+	/* cached, or asked for already */
+	if (e && (e->state != E_DONE || e->expires > now))
+		return;
 
-		/* stale: ask again, keep the old name until there is a new one */
-		e->state = E_WANT;
-		nwant++;
+	if (share < PTR_SHARE_MIN)
+		share = PTR_SHARE_MIN;
+
+	/* before a slot is taken: requests are never evicted, so those of one
+	 * device could crowd out everybody else's */
+	day_roll(now);
+	used = share_used(dev);
+	if (*used >= share) {
+		ptr_stat_share_denied++;
 		return;
 	}
 
-	e = slot_for_new(now);
-	if (!e)
-		return;
+	/* stale: ask again, keep the old name until there is a new one */
+	if (!e) {
+		e = slot_for_new(now);
+		if (!e)
+			return;
 
-	e->ip = *ip;
+		e->ip = *ip;
+	}
+
 	e->state = E_WANT;
 	nwant++;
+	(*used)++;
 }
 
 const char *
@@ -212,15 +263,6 @@ ptr_build_query(const struct cs_addr *ip, uint16_t id, uint8_t *buf, size_t bufs
 	buf[pos++] = 1;		/* IN */
 
 	return pos;
-}
-
-static void
-day_roll(time_t now)
-{
-	if (now - day_start >= 86400) {
-		day_start = now;
-		day_count = 0;
-	}
 }
 
 unsigned
@@ -490,7 +532,8 @@ ptr_clear(void)
 	last_sent = -1000;
 	day_start = 0;
 	day_count = 0;
+	nshares = share_other = 0;
 }
 
-size_t ptr_mem(void) { return sizeof(cache) + mem; }
+size_t ptr_mem(void) { return sizeof(cache) + sizeof(shares) + mem; }
 size_t ptr_count(void) { return names; }

@@ -121,6 +121,7 @@ cs_status(struct ubus_context *ctx, struct ubus_object *obj UNUSED,
 	blobmsg_add_u64(&b, "ptr_names", ptr_stat_names);
 	blobmsg_add_u64(&b, "ptr_timeouts", ptr_stat_timeouts);
 	blobmsg_add_u32(&b, "ptr_budget_left", ptr_budget_left(cs_mono()));
+	blobmsg_add_u64(&b, "ptr_share_denied", ptr_stat_share_denied);
 	blobmsg_add_u32(&b, "seen_devices", seen_count());
 	blobmsg_add_u64(&b, "conntrack_events", cs_stat_ct_events);
 	blobmsg_add_u64(&b, "conntrack_dumps", cs_stat_ct_dumps);

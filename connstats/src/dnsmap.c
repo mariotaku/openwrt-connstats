@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: ISC */
-/* Bounded, LRU, age-limited (addr -> queried name) maps. */
+/* Bounded, LRU, age-limited (addr -> queried name) maps. A name that is looked
+ * up stays; a full per-client pool evicts from the client holding the most. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,11 +26,21 @@ struct entry {
 	char name[];
 };
 
+struct count {
+	uint64_t client;
+	uint32_t n;
+};
+
 struct pool {
 	struct entry *bucket[NBUCKETS];
 	struct list_head lru;	/* head = most recent */
 	size_t n;
 	size_t mem;
+	/* per-client pools only: entries per client, for eviction */
+	struct count *cnt;
+	unsigned ncnt, cnt_cap;
+	bool fair;
+	bool stale;		/* cnt could not grow: rebuild before use */
 };
 
 /* kind 0: names from DNS answers; kind 1: TLS server names (SNI) */
@@ -51,6 +62,7 @@ init(void)
 	for (k = 0; k < NKINDS; k++) {
 		INIT_LIST_HEAD(&per_client_k[k].lru);
 		INIT_LIST_HEAD(&global_k[k].lru);
+		per_client_k[k].fair = true;
 	}
 	inited = true;
 }
@@ -72,6 +84,104 @@ hash(uint64_t client, const uint8_t *addr)
 	return h % NBUCKETS;
 }
 
+static struct count *
+cnt_find(struct pool *p, uint64_t client)
+{
+	unsigned i;
+
+	for (i = 0; i < p->ncnt; i++)
+		if (p->cnt[i].client == client)
+			return &p->cnt[i];
+
+	return NULL;
+}
+
+static bool
+cnt_inc(struct pool *p, uint64_t client)
+{
+	struct count *c = cnt_find(p, client);
+
+	if (!c) {
+		if (p->ncnt == p->cnt_cap) {
+			c = realloc(p->cnt, (p->cnt_cap + 8) * sizeof(*c));
+			if (!c)
+				return false;
+
+			p->cnt = c;
+			p->cnt_cap += 8;
+		}
+
+		c = &p->cnt[p->ncnt++];
+		c->client = client;
+		c->n = 0;
+	}
+
+	c->n++;
+	return true;
+}
+
+static void
+cnt_dec(struct pool *p, uint64_t client)
+{
+	struct count *c = cnt_find(p, client);
+
+	if (c && !--c->n)
+		*c = p->cnt[--p->ncnt];
+}
+
+static void
+cnt_rebuild(struct pool *p)
+{
+	struct list_head *l;
+
+	p->ncnt = 0;
+	p->stale = false;
+
+	for (l = p->lru.next; l != &p->lru; l = l->next)
+		if (!cnt_inc(p, list_entry(l, struct entry, lru)->client)) {
+			p->stale = true;
+			return;
+		}
+}
+
+/* The entry a full pool gives up for one of `client`: the least recently used,
+ * in a per-client pool that of the client holding the most (`client` itself on
+ * a tie), so that a busy device cannot push out a quiet one. */
+static struct entry *
+victim(struct pool *p, uint64_t client)
+{
+	struct entry *tail = list_last_entry(&p->lru, struct entry, lru);
+	struct count *most;
+	struct list_head *l;
+	unsigned i;
+
+	if (!p->fair)
+		return tail;
+
+	if (p->stale)
+		cnt_rebuild(p);
+
+	if (p->stale || !p->ncnt)
+		return tail;		/* no memory for the counts: plain LRU */
+
+	most = cnt_find(p, client);
+	if (!most)
+		most = &p->cnt[0];
+
+	for (i = 0; i < p->ncnt; i++)
+		if (p->cnt[i].n > most->n)
+			most = &p->cnt[i];
+
+	for (l = p->lru.prev; l != &p->lru; l = l->prev) {
+		struct entry *e = list_entry(l, struct entry, lru);
+
+		if (e->client == most->client)
+			return e;
+	}
+
+	return tail;
+}
+
 static void
 drop(struct pool *p, struct entry *e)
 {
@@ -84,6 +194,8 @@ drop(struct pool *p, struct entry *e)
 		*pp = e->hnext;
 
 	list_del(&e->lru);
+	if (p->fair && !p->stale)
+		cnt_dec(p, e->client);
 	p->n--;
 	p->mem -= sizeof(*e) + strlen(e->name) + 1;
 	free(e);
@@ -119,7 +231,7 @@ put(struct pool *p, uint64_t client, const uint8_t *addr, const char *name, time
 	}
 
 	while (p->n >= DNSMAP_MAX_ENTRIES && !list_empty(&p->lru))
-		drop(p, list_last_entry(&p->lru, struct entry, lru));
+		drop(p, victim(p, client));
 
 	e = calloc(1, sizeof(*e) + nlen + 1);
 	if (!e)
@@ -136,6 +248,8 @@ put(struct pool *p, uint64_t client, const uint8_t *addr, const char *name, time
 	list_add(&e->lru, &p->lru);
 	p->n++;
 	p->mem += sizeof(*e) + nlen + 1;
+	if (p->fair && !p->stale && !cnt_inc(p, client))
+		p->stale = true;
 }
 
 static const char *
@@ -150,6 +264,11 @@ get(struct pool *p, uint64_t client, const uint8_t *addr, time_t now)
 		drop(p, e);
 		return NULL;
 	}
+
+	/* in use: it stays for another day. `now` may be older than the stamp */
+	if (now > e->ts)
+		e->ts = now;
+	list_move(&e->lru, &p->lru);
 
 	return e->name;
 }
@@ -219,7 +338,8 @@ dnsmap_mem(void)
 	int k;
 
 	for (k = 0; k < NKINDS; k++)
-		m += per_client_k[k].mem + global_k[k].mem + 2 * sizeof(struct pool);
+		m += per_client_k[k].mem + global_k[k].mem + 2 * sizeof(struct pool) +
+		     per_client_k[k].cnt_cap * sizeof(struct count);
 
 	return m;
 }
@@ -229,6 +349,11 @@ clear_pool(struct pool *p)
 {
 	while (!list_empty(&p->lru))
 		drop(p, list_first_entry(&p->lru, struct entry, lru));
+
+	free(p->cnt);
+	p->cnt = NULL;
+	p->ncnt = p->cnt_cap = 0;
+	p->stale = false;
 }
 
 void
@@ -275,9 +400,9 @@ name_ok(const char *n)
 }
 
 static int
-save_pool(FILE *f, const struct pool *p, char chr, time_t mono, time_t wall)
+save_pool(FILE *f, const struct pool *p, char chr, size_t max, time_t mono, time_t wall)
 {
-	size_t skip = p->n > DNSMAP_SAVE_MAX ? p->n - DNSMAP_SAVE_MAX : 0;
+	size_t skip = p->n > max ? p->n - max : 0;
 	struct list_head *l;
 	size_t i = 0;
 	int n = 0, j;
@@ -325,8 +450,12 @@ dnsmap_save(const char *path, time_t mono, time_t wall)
 	fprintf(f, "%s\n", MAP_MAGIC);
 
 	for (k = 0; k < NKINDS; k++) {
-		n += save_pool(f, &per_client_k[k], kind_chr[k][0], mono, wall);
-		n += save_pool(f, &global_k[k], kind_chr[k][1], mono, wall);
+		/* the per-client pools in full: the oldest entries there are
+		 * the quiet devices' */
+		n += save_pool(f, &per_client_k[k], kind_chr[k][0], DNSMAP_MAX_ENTRIES,
+		               mono, wall);
+		n += save_pool(f, &global_k[k], kind_chr[k][1], DNSMAP_SAVE_MAX,
+		               mono, wall);
 	}
 
 	if (fflush(f) || ferror(f) || fclose(f)) {
@@ -395,7 +524,7 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 		return -EINVAL;
 	}
 
-	while (fgets(line, sizeof(line), f) && lines++ < 4 * DNSMAP_SAVE_MAX + 16) {
+	while (fgets(line, sizeof(line), f) && lines++ < NKINDS * (DNSMAP_MAX_ENTRIES + DNSMAP_SAVE_MAX) + 16) {
 		struct pool *p;
 		uint8_t addr[16];
 		uint64_t client;

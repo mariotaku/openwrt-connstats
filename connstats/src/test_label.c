@@ -24,7 +24,8 @@ void cs_log_info(const char *fmt, ...) { (void)fmt; }
 
 /* store.c needs these from the daemon */
 struct cs_config cfg = { .max_devices = 256, .max_dest = 512 };
-bool cs_selected(uint64_t id) { (void)id; return true; }
+static uint64_t unselected;	/* a device with no per-client names */
+bool cs_selected(uint64_t id) { return id != unselected; }
 
 static uint32_t
 ip(const char *s)
@@ -167,12 +168,14 @@ lookup_cb(uint64_t client, const struct cs_addr *rip, void *ctx)
 
 static int hooked;
 static struct cs_addr hooked_ip;
+static uint64_t hooked_dev;
 
 static void
-hook(const struct cs_addr *rip)
+hook(const struct cs_addr *rip, uint64_t devid)
 {
 	hooked++;
 	hooked_ip = *rip;
+	hooked_dev = devid;
 }
 
 static void
@@ -213,9 +216,162 @@ test_sweep(void)
 	hooked = 0;
 	store_relabel_sweep(t, lookup_cb, NULL);
 	{ struct cs_addr x = a4(ip("192.0.2.99")); CHECK(hooked == 1 && addr_eq(&hooked_ip, &x)); }
+	CHECK(hooked_dev == cid(A));
 	store_bare_hook = NULL;
 
 	store_reset(t, true, 0);
+}
+
+/* Is the name in the device's own table? The global one, which would answer
+ * too, gets another name from a device that has none of its own. A hit is a
+ * use of the entry: check after the evictions under test. */
+static bool
+has_own(uint64_t c, uint32_t x, time_t t)
+{
+	const char *n;
+
+	unselected = cid(ip("10.0.0.99"));
+	add4(ip("10.0.0.99"), x, "global.example.com", t);
+	unselected = 0;
+	n = lookup4(c, x, t);
+
+	return n && strcmp(n, "global.example.com");
+}
+
+#define C ip("10.0.0.4")
+
+/* n names of the device c, from address `base` up */
+static void
+fill(uint32_t c, uint32_t base, int n, time_t t)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		add4(c, base + i, "n.example.com", t);
+}
+
+static void
+test_in_use(void)
+{
+	time_t t = 1000, h;
+	const char *g;
+
+	/* used every hour: stays past a day; unused: gone */
+	dnsmap_clear();
+	add4(A, X, "used.example.com", t);
+	sni4(A, ip("192.0.2.11"), "usedsni.example.com", t);
+	add4(A, ip("192.0.2.12"), "idle.example.com", t);
+	for (h = 1; h <= 50; h++) {
+		CHECK(lookup4(A, X, t + h * 3600) != NULL);
+		CHECK(lookup_sni4(A, ip("192.0.2.11"), t + h * 3600) != NULL);
+	}
+	CHECK(lookup4(A, ip("192.0.2.12"), t + 50 * 3600) == NULL);
+
+	/* an older clock does not take the stamp back */
+	CHECK(lookup4(A, X, t) != NULL);
+	CHECK(lookup4(A, X, t + 50 * 3600 + DNSMAP_MAX_AGE) != NULL);
+
+	/* a global hit stays alive too, and is not copied to the asker */
+	dnsmap_clear();
+	add4(A, X, "global.example.com", t);
+	sni4(A, X, "globalsni.example.com", t);
+	for (h = 1; h <= 50; h++) {
+		g = lookup4(B, X, t + h * 3600);
+		CHECK(g && !strcmp(g, "global.example.com"));
+		CHECK(lookup_sni4(B, X, t + h * 3600) != NULL);
+	}
+	CHECK(dnsmap_count_client() == 1 && dnsmap_count_sni() == 1);
+}
+
+static void
+test_eviction(void)
+{
+	const uint32_t NA = 0xc6336400u, NB = 0xcb007100u, NC = 0x0a640000u;
+	const int M = DNSMAP_MAX_ENTRIES;
+	time_t t = 1000;
+	size_t empty;
+	int i, r, own;
+
+	dnsmap_clear();
+	empty = dnsmap_mem();
+
+	/* a used entry is not the least recently used one any more */
+	fill(A, NA, M, t);
+	CHECK(lookup4(A, NA, t) != NULL);
+	fill(A, NA + M, 1, t);
+	CHECK(has_own(A, NA, t));
+	CHECK(!has_own(A, NA + 1, t));
+	CHECK(has_own(A, NA + 2, t));
+
+	/* a flooder loses its own oldest, not another device's few */
+	dnsmap_clear();
+	CHECK(dnsmap_mem() == empty);
+	fill(B, NB, 3, t);
+	fill(A, NA, M + 100, t);
+	CHECK(dnsmap_count_client() == (size_t)M);
+	CHECK(!has_own(A, NA, t));
+	CHECK(!has_own(A, NA + 102, t));
+	CHECK(has_own(A, NA + 103, t));
+	for (i = 0; i < 3; i++)
+		CHECK(has_own(B, NB + i, t));
+
+	/* a tie: the device that is adding gives up its own, though the
+	 * other's are older */
+	dnsmap_clear();
+	fill(B, NB, M / 2, t);
+	fill(A, NA, M / 2, t);
+	fill(A, NA + M / 2, 1, t);
+	CHECK(!has_own(A, NA, t));
+	CHECK(has_own(B, NB, t));
+
+	/* the counts follow replaced names: A has 1000 entries however often
+	 * they are renamed, so it is B that makes room for a third device */
+	dnsmap_clear();
+	fill(B, NB, M - 1000, t);
+	fill(A, NA, 1000, t);
+	for (r = 0; r < 5; r++)
+		for (i = 0; i < 1000; i++)
+			add4(A, NA + i, r & 1 ? "a.example.com" : "bb.example.com", t);
+	fill(C, NC, 1, t);
+	CHECK(has_own(A, NA, t));
+	CHECK(!has_own(B, NB, t));
+
+	/* and expired ones */
+	dnsmap_clear();
+	for (r = 0; r < 5; r++) {
+		time_t at = t + r * 2 * DNSMAP_MAX_AGE;
+
+		fill(A, NA, 1000, at);
+		for (i = 0; i < 1000; i++)
+			CHECK(lookup4(A, NA + i, at + DNSMAP_MAX_AGE + 1) == NULL);
+	}
+	CHECK(dnsmap_count_client() == 0);
+	fill(B, NB, M - 1000, t);
+	fill(A, NA, 1000, t);
+	fill(C, NC, 1, t);
+	CHECK(has_own(A, NA, t));
+	CHECK(!has_own(B, NB, t));
+
+	/* and a clear */
+	fill(A, NA, M, t);
+	dnsmap_clear();
+	CHECK(dnsmap_mem() == empty);
+	fill(B, NB, M - 1000, t);
+	fill(A, NA, 1000, t);
+	fill(C, NC, 1, t);
+	CHECK(has_own(A, NA, t));
+	CHECK(!has_own(B, NB, t));
+
+	/* many devices: every one keeps its entries while one floods */
+	dnsmap_clear();
+	for (i = 0; i < 40; i++)
+		fill(NC + i, NB + i, 1, t);
+	fill(A, NA, M, t);
+	for (own = 0, i = 0; i < 40; i++)
+		own += has_own(NC + i, NB + i, t);
+	CHECK(own == 40);
+
+	dnsmap_clear();
 }
 
 static void
@@ -260,10 +416,14 @@ test_persist(void)
 		CHECK(!strcmp(lookup_sni4(B, ip("192.0.2.12"), 20), "old.example.com"));
 
 		/* absolute expiry survived the clock change: the same instant */
-		CHECK(lookup_sni4(B, ip("192.0.2.12"), 20 + 29) != NULL);
+		dnsmap_clear();
+		CHECK(dnsmap_load(path, 20, wall + 30) == 7);
 		CHECK(lookup_sni4(B, ip("192.0.2.12"), 20 + 31) == NULL);
-		CHECK(lookup4(A, X, 20 + DNSMAP_MAX_AGE - 140) != NULL);
 		CHECK(lookup4(A, X, 20 + DNSMAP_MAX_AGE - 120) == NULL);
+		dnsmap_clear();
+		CHECK(dnsmap_load(path, 20, wall + 30) == 7);
+		CHECK(lookup_sni4(B, ip("192.0.2.12"), 20 + 29) != NULL);
+		CHECK(lookup4(A, X, 20 + DNSMAP_MAX_AGE - 140) != NULL);
 	}
 
 	/* load much later: expired entries dropped */
@@ -281,12 +441,24 @@ test_persist(void)
 	for (i = 0; i < DNSMAP_MAX_ENTRIES; i++)
 		add4(A, 0xc0000200u + 0x10000 * 0 + i, "n.example.com", mono + i);
 	n = dnsmap_save(path, mono + DNSMAP_MAX_ENTRIES, wall);
-	CHECK(n == 2 * DNSMAP_SAVE_MAX);	/* bounded: the newest of each table */
+	/* per-client in full, of the global table the newest */
+	CHECK(n == DNSMAP_MAX_ENTRIES + DNSMAP_SAVE_MAX);
 	dnsmap_clear();
-	CHECK(dnsmap_load(path, mono, wall) == 2 * DNSMAP_SAVE_MAX);
-	CHECK(dnsmap_count_client() == DNSMAP_SAVE_MAX);
+	CHECK(dnsmap_load(path, mono, wall) == DNSMAP_MAX_ENTRIES + DNSMAP_SAVE_MAX);
+	CHECK(dnsmap_count_client() == DNSMAP_MAX_ENTRIES);
+	CHECK(dnsmap_count_global() == DNSMAP_SAVE_MAX);
 	CHECK(lookup4(A, 0xc0000200u + DNSMAP_MAX_ENTRIES - 1, mono + DNSMAP_MAX_ENTRIES) != NULL);
-	CHECK(lookup4(A, 0xc0000200u, mono + DNSMAP_MAX_ENTRIES) == NULL);
+	CHECK(lookup4(A, 0xc0000200u, mono + DNSMAP_MAX_ENTRIES) != NULL);
+
+	/* a quiet device's old name survives a restart behind a busy one */
+	dnsmap_clear();
+	add4(B, X, "quiet.example.com", mono - 80000);
+	for (i = 1; i < DNSMAP_MAX_ENTRIES; i++)
+		add4(A, 0xc6336400u + i, "n.example.com", mono);
+	CHECK(dnsmap_save(path, mono, wall) == DNSMAP_MAX_ENTRIES + DNSMAP_SAVE_MAX);
+	dnsmap_clear();
+	CHECK(dnsmap_load(path, mono, wall) == DNSMAP_MAX_ENTRIES + DNSMAP_SAVE_MAX);
+	CHECK(has_own(B, X, mono));
 
 	/* missing file */
 	CHECK(dnsmap_load("/nonexistent/test_label", mono, wall) == -ENOENT);
@@ -418,6 +590,7 @@ test_v6(void)
 	CHECK(store_relabel_sweep(t, lookup_cb, NULL) == 1);
 	CHECK(find_dest(d, "global2.example.com") && !find_dest(d, "2001:db8::12"));
 	{ struct cs_addr z = a6("2001:db8::99"); CHECK(hooked == 1 && addr_eq(&hooked_ip, &z)); }
+	CHECK(hooked_dev == DEV);
 	store_bare_hook = NULL;
 
 	/* IPv6 entries survive save and load, with a 64-bit client */
@@ -463,6 +636,8 @@ test_v6(void)
 int main(void)
 {
 	test_priority();
+	test_in_use();
+	test_eviction();
 	test_relabel();
 	test_sweep();
 	test_persist();

@@ -36,6 +36,7 @@
 #include "dnsmap.h"
 #include "label.h"
 #include "sni.h"
+#include "ptr.h"
 #include "ptr_io.h"
 #include "store.h"
 #include "seen.h"
@@ -577,6 +578,15 @@ sweep_lookup(uint64_t client, const struct cs_addr *rip, void *ctx UNUSED)
 	return label_lookup(client, rip, cs_mono());
 }
 
+/* name today's bare rows; the rest go to reverse DNS, whose daily budget the
+ * devices of the table share */
+static void
+relabel_sweep(void)
+{
+	ptr_set_devices(store_main()->ndev);
+	store_relabel_sweep(store_main(), sweep_lookup, NULL);
+}
+
 /* a name map saved before the clients became device identities */
 static uint64_t
 legacy_client(uint32_t ip)
@@ -716,7 +726,7 @@ refresh_cb(struct uloop_timeout *t)
 	hosts_poll();
 	fold_ghosts();
 	leases_apply();
-	store_relabel_sweep(store_main(), sweep_lookup, NULL);
+	relabel_sweep();
 
 	/* netifd may not have brought the LAN up yet: ask again soon */
 	uloop_timeout_set(t, (n_subnets ? cfg.refresh_interval : 5) * 1000);
@@ -847,7 +857,7 @@ midnight_cb(struct uloop_timeout *t)
 	ident_poll();
 	hosts_poll();
 	leases_apply();
-	store_relabel_sweep(store_main(), sweep_lookup, NULL);
+	relabel_sweep();
 	close_day(cur_day);
 	history_day(0, cur_day);
 	do_save();
