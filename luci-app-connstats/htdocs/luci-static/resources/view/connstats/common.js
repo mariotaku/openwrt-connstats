@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: ISC */
 'use strict';
 'require baseclass';
 'require rpc';

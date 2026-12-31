@@ -487,11 +487,19 @@ test_persist(void)
 	fputs("something else\n", f);
 	fclose(f);
 	CHECK(dnsmap_load(path, mono, wall) == -EINVAL);
+	/* another header: an empty map, however good the lines look */
+	dnsmap_clear();
+	f = fopen(path, "w");
+	fputs("connstats-dnsmap 1\n", f);
+	fputs("d 0 00000000000000000000ffffc000020a 1800000100 other.example.com\n", f);
+	fclose(f);
+	CHECK(dnsmap_load(path, mono, wall) == -EINVAL);
+	CHECK(dnsmap_count_client() == 0 && dnsmap_count_global() == 0);
 	f = fopen(path, "w");
 	fclose(f);
 	CHECK(dnsmap_load(path, mono, wall) == -EINVAL);
 	f = fopen(path, "w");
-	fputs("connstats-dnsmap 1\n", f);
+	fputs("connstats-dnsmap 2\n", f);
 	for (i = 0; i < 400; i++)
 		fputc('D', f);
 	fputc('\n', f);
@@ -518,12 +526,6 @@ test_persist(void)
 	dnsmap_clear();
 }
 
-static uint64_t
-legacy_map(uint32_t c)
-{
-	return c == ip("10.0.0.2") ? 0x020000000001ULL : 0;	/* the other one is not known */
-}
-
 /* IPv6: the same maps, keyed by device identity: a lookup over either
  * transport names the flows of either family */
 static void
@@ -537,7 +539,6 @@ test_v6(void)
 	struct cs_addr x6 = a6("2001:db8::10"), y6 = a6("2001:db8::11"), w6 = a6("2001:db8::12"), g6 = a6("2001:4860:4860::8888");
 	struct cs_addr c1 = a6("2606:4700:4700::1111"), q9 = a6("2620:fe::fe"), x4 = a4(X);
 	char path[256];
-	FILE *f;
 	int fd;
 
 	dnsmap_clear();
@@ -603,30 +604,6 @@ test_v6(void)
 	CHECK(!strcmp(dnsmap_lookup(DEV, &x6, mono), "v6only.example.com"));
 	CHECK(!strcmp(dnsmap_lookup(DEV, &x4, mono), "v4only.example.com"));
 	CHECK(!strcmp(dnsmap_lookup(OTHER, &y6, mono), "global.example.com"));
-
-	/* a file of the previous format: per-client entries are re-keyed through
-	 * the hook, or dropped without one; global ones stay */
-	f = fopen(path, "w");
-	fputs("connstats-dnsmap 1\n", f);
-	fputs("D 167772162 00000000000000000000ffffc000020a 1800000100 old.example.com\n", f);
-	fputs("D 167772163 00000000000000000000ffffc000020b 1800000100 unknown.example.com\n", f);
-	fputs("d 0 00000000000000000000ffffc000020c 1800000100 oldglobal.example.com\n", f);
-	fclose(f);
-	dnsmap_clear();
-	dnsmap_legacy_client = legacy_map;
-	CHECK(dnsmap_load(path, mono, wall) == 2);
-	{
-		struct cs_addr o = a4(ip("192.0.2.10")), u = a4(ip("192.0.2.11")), g = a4(ip("192.0.2.12"));
-
-		CHECK(!strcmp(dnsmap_lookup(DEV, &o, mono), "old.example.com"));
-		CHECK(dnsmap_lookup(OTHER, &o, mono) == NULL);
-		CHECK(dnsmap_lookup(DEV, &u, mono) == NULL);
-		CHECK(!strcmp(dnsmap_lookup(OTHER, &g, mono), "oldglobal.example.com"));
-	}
-	dnsmap_clear();
-	dnsmap_legacy_client = NULL;
-	CHECK(dnsmap_load(path, mono, wall) == 1);
-	CHECK(dnsmap_count_client() == 0 && dnsmap_count_global() == 1);
 
 	unlink(path);
 	dnsmap_clear();

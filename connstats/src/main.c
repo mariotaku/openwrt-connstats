@@ -587,15 +587,6 @@ relabel_sweep(void)
 	store_relabel_sweep(store_main(), sweep_lookup, NULL);
 }
 
-/* a name map saved before the clients became device identities */
-static uint64_t
-legacy_client(uint32_t ip)
-{
-	uint64_t via;
-
-	return ident_resolve(ip, &via);
-}
-
 /* ---- timers --------------------------------------------------------- */
 
 static char cur_day[9];
@@ -626,7 +617,8 @@ fold_resolve(uint32_t ip, uint64_t *via, void *ctx UNUSED)
 	return ident_resolve(ip, via);
 }
 
-/* an address-keyed row of the router itself (older versions counted them) */
+/* The router's own traffic is not counted, but a saved state file may hold an
+ * address-keyed row for one of its addresses: such a row is discarded. */
 static bool
 keep_not_router(uint64_t id)
 {
@@ -966,8 +958,8 @@ main(int argc, char **argv)
 		if (!loaded && cfg.persist_path[0])
 			loaded = store_load(store_main(), cfg.persist_path, saved) >= 0;
 
-		/* a via saved by an earlier version may be the device's own
-		 * radio: re-resolve it now, an idle device sees no flow event */
+		/* a saved via may be the device's own radio: re-resolve it now,
+		 * an idle device sees no flow event */
 		if (loaded) {
 			struct table *t = store_main();
 			int i;
@@ -1003,7 +995,6 @@ main(int argc, char **argv)
 	{
 		int n;
 
-		dnsmap_legacy_client = legacy_client;
 		n = dnsmap_load(CS_DNSMAP_FILE, cs_mono(), time(NULL));
 
 		if (n >= 0)

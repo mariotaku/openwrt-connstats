@@ -429,8 +429,9 @@ dest_merge(struct dest *e, const struct dest *o)
 	struct cs_addr a;
 	int k;
 
-	/* a row that holds nothing (left by 0.1.0-r4 and older, see
-	 * store_account) only contributes its addresses */
+	/* a row that holds nothing (no connections, no bytes: a saved state file
+	 * may carry one, store_account never creates it) only contributes its
+	 * addresses */
 	if (!o->conns && !o->bytes_out && !o->bytes_in) {
 		for (k = 0; k < o->nips; k++) {
 			dest_ip(o, k, &a);

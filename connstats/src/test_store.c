@@ -550,14 +550,14 @@ static void test_restart_bare_rows(const char *tmpdir)
 	fake_flow(dev, cli, RIP(198, 51, 100, 7), 8883, true, 0, 0, 1300);
 	CHECK(d && count_label(d, "198.51.100.7") == 1);
 
-	/* state written by 0.1.0-r4 already holds the leftover zero rows: the
-	 * sweep folds them into the named row without moving its last_seen */
+	/* a state file may already hold leftover zero rows: the sweep folds
+	 * them into the named row without moving its last_seen */
 	{
 		struct table old = { 0 };
 		struct device *o = store_get(&old, dev, cli, 1400, NULL);
 
 		store_account(o, "203.0.113.10", 6, 443, s3a, 1, 0, 0, 1400);
-		o->dest[0].conns = 0;		/* as r4 left it: conns 0, 0 B */
+		o->dest[0].conns = 0;		/* the leftover: conns 0, 0 B */
 		o->conns = 0;
 		store_merge_table(t, &old);	/* the state file loader's path */
 		store_free(&old);

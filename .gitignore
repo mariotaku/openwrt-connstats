@@ -1,14 +1,5 @@
-# host test binaries and objects
-connstats/src/test_dnsparse
-connstats/src/test_store
-connstats/src/test_seen
+# build output and host test binaries
 *.o
-connstats/src/test_ident
-connstats/src/test_doh
-connstats/src/test_flowset
-connstats/src/test_flow
-connstats/src/test_sni
-connstats/src/test_label
-connstats/src/test_ptr
-connstats/src/test_pkt
-connstats/src/test_learn
+connstats/src/connstats
+connstats/src/test_*
+!connstats/src/test_*.c

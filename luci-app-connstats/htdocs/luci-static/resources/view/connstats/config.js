@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: ISC */
 'use strict';
 'require view';
 'require form';
@@ -34,7 +35,7 @@ return view.extend({
 		o.default = 'exclude';
 
 		o = s.taboption('general', form.DynamicList, 'mac', _('Listed devices'),
-			_('Devices that are not tracked are dropped at once and nothing about them is stored.'));
+			_('No traffic is recorded for devices that are not tracked, only when they were last seen, at which address and under which name.'));
 		o.datatype = 'macaddr';
 		o.rmempty = true;
 

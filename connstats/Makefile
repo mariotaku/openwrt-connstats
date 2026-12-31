@@ -1,11 +1,12 @@
+# SPDX-License-Identifier: ISC
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=connstats
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=17
+PKG_RELEASE:=18
 
 PKG_LICENSE:=ISC BSD-2-Clause
-PKG_MAINTAINER:=connstats contributors
+PKG_MAINTAINER:=Mariotaku <git@mariotaku.me>
 
 include $(INCLUDE_DIR)/package.mk
 

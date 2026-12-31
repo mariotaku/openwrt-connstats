@@ -44,11 +44,6 @@ const char *dnsmap_lookup(uint64_t client, const struct cs_addr *addr, time_t no
 int dnsmap_save(const char *path, time_t mono, time_t wall);
 int dnsmap_load(const char *path, time_t mono, time_t wall);
 
-/* A file written by 0.1.0-r14 and older keys the per-client entries by IPv4
- * address (host order); this turns one into a device identity. Without it
- * (NULL) those entries are dropped on load, the global ones are kept. */
-extern uint64_t (*dnsmap_legacy_client)(uint32_t ip);
-
 size_t dnsmap_count_client(void);
 size_t dnsmap_count_global(void);
 size_t dnsmap_mem(void);

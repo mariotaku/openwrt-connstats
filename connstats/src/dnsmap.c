@@ -378,9 +378,6 @@ dnsmap_clear(void)
  * monotonic clock restarts with the system; it is the time the entry would
  * have aged out anyway. */
 #define MAP_MAGIC "connstats-dnsmap 2"
-#define MAP_MAGIC_V1 "connstats-dnsmap 1"	/* client is an IPv4 address */
-
-uint64_t (*dnsmap_legacy_client)(uint32_t ip);
 
 static const char kind_chr[NKINDS][2] = { { 'D', 'd' }, { 'S', 's' } };
 
@@ -504,7 +501,6 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 	char line[LABEL_MAX + 128];
 	FILE *f = fopen(path, "r");
 	int n = 0, lines = 0;
-	bool legacy = false;
 
 	init();
 
@@ -516,10 +512,7 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 		return -EINVAL;
 	}
 
-	if (!strcmp(line, MAP_MAGIC_V1 "\n")) {
-		legacy = true;
-	}
-	else if (strcmp(line, MAP_MAGIC "\n")) {
+	if (strcmp(line, MAP_MAGIC "\n")) {
 		fclose(f);
 		return -EINVAL;
 	}
@@ -551,15 +544,6 @@ dnsmap_load(const char *path, time_t mono, time_t wall)
 		client = strtoull(line + 2, &end, 10);
 		if (end == line + 2 || *end != ' ' || (global_pool && client))
 			continue;
-
-		if (legacy && client) {
-			if (client > 0xffffffffu || !dnsmap_legacy_client)
-				continue;
-
-			client = dnsmap_legacy_client((uint32_t)client);
-			if (!client)
-				continue;
-		}
 
 		pos = end + 1 - line;
 		if (strlen(line + pos) < 34 || unhex(line + pos, addr))
