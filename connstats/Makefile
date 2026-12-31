@@ -14,6 +14,7 @@ define Package/connstats
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Per-device outbound connection statistics
+  URL:=https://github.com/mariotaku/openwrt-connstats
   DEPENDS:=+libubox +libubus +libuci +libnl-tiny +zlib +kmod-nf-conntrack-netlink \
 	+kmod-nfnetlink-log +firewall4
   # connstats zeroes the conntrack byte counters on every read (as nlbwmon

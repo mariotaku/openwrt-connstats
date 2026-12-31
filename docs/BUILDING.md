@@ -35,6 +35,10 @@ apk add --allow-untrusted ./connstats-*.apk ./luci-app-connstats-*.apk
 
 If the menu entry doesn't show up, log out of the web interface and back in.
 
+## Make a release
+
+Build from a fresh clone placed inside the SDK as `feeds/connstats`, not through `src-link`: the packages record the path they were built from and include any stray files in the source folders. Then tag the commit and attach the packages to a GitHub release under the names used in the [README](../README.md#install), without the version, so the steps there stay correct.
+
 ## Run the tests
 
 The unit tests run on your computer, without the SDK. They need GCC and zlib:

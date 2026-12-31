@@ -30,7 +30,23 @@ connstats only watches. It doesn't block anything, and it can't see what is insi
 
 ## Install
 
-There are no ready-made packages yet, so you have to [build them yourself](docs/BUILDING.md).
+Ready-made packages are for OpenWrt 25.12 on routers with an `aarch64_cortex-a53` processor. To check yours, run `cat /etc/apk/arch` on the router. For anything else, [build them yourself](docs/BUILDING.md).
+
+1. Download both `.apk` files from the [latest release](https://github.com/mariotaku/openwrt-connstats/releases/latest).
+2. Copy them to the router (use your router's address):
+
+   ```sh
+   scp -O connstats_aarch64_cortex-a53.apk luci-app-connstats.apk root@192.168.1.1:/tmp/
+   ```
+
+3. Log in to the router with `ssh`, then install them:
+
+   ```sh
+   apk update
+   apk add --allow-untrusted /tmp/connstats_aarch64_cortex-a53.apk /tmp/luci-app-connstats.apk
+   ```
+
+`--allow-untrusted` is needed because the packages aren't signed with a key your router knows. To update later, repeat the same steps. Your settings are kept.
 
 After installing, open your router's web page and go to **Status → Connection Stats**. To choose which devices to track, go to **Services → Connection Stats**.
 
